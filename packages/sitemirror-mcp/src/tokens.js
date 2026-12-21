@@ -17,7 +17,7 @@ function collect(css, buckets) {
   const colorRe = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/g;
   for (const m of css.match(colorRe) || []) bump(buckets.colors, m.replace(/\s+/g, ' ').toLowerCase());
   const decl = (prop, bucket) => {
-    const re = new RegExp(`${prop}\\s*:\\ *([^;}]+)`, 'gi');
+    const re = new RegExp(`${prop}\\s*:\\s*([^;}]+)`, 'gi');
     for (const m of css.matchAll(re)) bump(bucket, m[1]);
   };
   decl('font-family', buckets.fonts);
