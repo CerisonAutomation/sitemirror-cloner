@@ -75,7 +75,14 @@ const PAGE_SCRIPT = function extractPage() {
         if (!text) continue;
         const name = isHeading ? `heading${counters.heading++}` : `text${counters.text++}`;
         into.push({ name, kind: 'text', value: text });
-        if (!collectOnly) node.nodeValue = `{{t:${prefix}${name}}}`;
+        if (!collectOnly) {
+          // keep leading/trailing spaces so words in adjacent inline
+          // elements do not merge in the rendered JSX
+          const raw = node.nodeValue;
+          const lead = /^\s/.test(raw) ? ' ' : '';
+          const trail = /\s$/.test(raw) ? ' ' : '';
+          node.nodeValue = `${lead}{{t:${prefix}${name}}}${trail}`;
+        }
       } else if (node.nodeType === 1) {
         if (REMOVE_TAGS.has(node.tagName)) { if (!collectOnly) node.remove(); continue; }
         walk(node, into, { ...opts, heading: isHeading });
@@ -167,7 +174,11 @@ const PAGE_SCRIPT = function extractPage() {
     const role = /^(header|nav)$/.test(block.tagName.toLowerCase()) ? 'header'
       : block.tagName.toLowerCase() === 'footer' ? 'footer' : 'section';
     let target = block;
-    while (target.children.length === 1 && target.tagName !== 'MAIN') target = target.children[0];
+    // keep header/footer elements intact (their tag is the semantic anchor);
+    // descend through single-child wrappers only for content sections
+    if (role === 'section') {
+      while (target.children.length === 1 && target.tagName !== 'MAIN') target = target.children[0];
+    }
 
     groupCounter = 0;
     const slots = [];
