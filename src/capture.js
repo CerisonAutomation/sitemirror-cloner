@@ -4,10 +4,17 @@
 
 import './pwinit.js';
 import { chromium } from 'playwright';
-import { assetPath, fetchResource, isHttp, normalizeUrl, mapLimit } from 'sitemirror-mcp/util';
+import { assetPath, fetchResource, isHttp, normalizeUrl, mapLimit, CHROME_UA } from 'sitemirror-mcp/util';
 import { normalizeRouteUrl, mergeRoutes, parseSitemap, isSitemapIndex, looksLikeSitemap, routePath } from './routes.js';
 import { pageExtractSource } from './extract.js';
 import { ensurePw } from './pwpath.js';
+
+/** A media/css url that came back as an HTML error page is not an asset. */
+function looksLikeErrorPage(got, url) {
+  const type = String(got.contentType || '').toLowerCase();
+  if (!type.includes('text/html')) return false;
+  return !/\.php($|\?)|\/$/i.test(new URL(url).pathname);
+}
 
 async function fetchSitemaps(origin, { timeoutMs }) {
   const out = [];
@@ -42,6 +49,13 @@ export async function capturePage(browser, pageUrl, { routeMapHint, timeoutMs = 
     if (!isHttp(url) || url.startsWith('data:') || url.startsWith('blob:')) return;
     if (assets.has(url)) return;
     const type = res.headers()['content-type'] || '';
+    if (type.includes('text/html')) {
+      // some servers answer media/css requests with an HTML error page;
+      // remember it as failed so the retry pass can fetch it properly
+      assets.set(url, { contentType: type, body: null, failed: true });
+      onAsset?.(url, type, null);
+      return;
+    }
     try {
       const body = await res.body();
       assets.set(url, { contentType: type, body: Buffer.from(body) });
@@ -98,7 +112,8 @@ export async function captureSite(options = {}) {
   const maxAssets = Math.max(50, Math.min(Number(options.maxAssets ?? 800), 4000));
 
   const sitemapUrls = await fetchSitemaps(origin, { timeoutMs });
-  const routeOrder = mergeRoutes(sitemapUrls, [startUrl], origin, { maxPages });
+  // the start URL always comes first so small page caps keep the home page
+  const routeOrder = mergeRoutes([startUrl, ...sitemapUrls], [startUrl], origin, { maxPages });
 
   const browser = await chromium.launch({ headless: true });
   const pages = [];
@@ -116,10 +131,18 @@ export async function captureSite(options = {}) {
   while (queue.length && pages.length < maxPages) {
     const batch = queue.splice(0, 3);
     const results = await mapLimit(batch, 3, (item) => capturePage(browser, item.url, { timeoutMs, onAsset }));
+    let backoff = false;
     for (let i = 0; i < results.length; i++) {
       const item = batch[i];
       const result = results[i];
       if (!result.ok) {
+        const status = result.status || 0;
+        // rate limiting / temporary errors: put the page back with a pause
+        if ([429, 502, 503, 504].includes(status) && (item.retries ?? 0) < 3) {
+          queue.push({ ...item, retries: (item.retries ?? 0) + 1 });
+          backoff = true;
+          continue;
+        }
         pages.push({ url: item.url, route: routePath(item.url), ok: false, error: result.error || `HTTP ${result.status}`, depth: item.depth });
         continue;
       }
@@ -149,21 +172,60 @@ export async function captureSite(options = {}) {
         if (dsc.depth <= maxDepth && pages.length + queue.length < maxPages) queue.push(dsc);
       }
     }
+    if (backoff) await new Promise((r) => setTimeout(r, 6000));
+    else await new Promise((r) => setTimeout(r, 300));
   }
-  await browser.close();
+  // retry assets whose response body raced with the page close, using a
+  // browser request context (some servers 404 plain bots on media files)
+  const retryContext = await browser.newContext();
+  const fetchViaBrowser = async (url) => {
+    try {
+      const res = await retryContext.request.get(url, { timeout: timeoutMs });
+      if (res.ok()) {
+        const body = await res.body();
+        return { contentType: res.headers()['content-type'] || '', body: Buffer.from(body) };
+      }
+    } catch { /* fall through */ }
+    const r = await fetchResource(url, { timeoutMs, headers: { 'user-agent': CHROME_UA, referer: startUrl } });
+    return r.ok ? { contentType: r.contentType, body: r.body } : null;
+  };
 
-  // retry assets that Playwright could not hand us a body for
   if (failedAssets.size && assetBodies.size < maxAssets) {
     const retry = [...failedAssets].filter((u) => !assetBodies.has(u)).slice(0, maxAssets - assetBodies.size);
-    const fetched = await mapLimit(retry, 6, async (u) => ({ u, res: await fetchResource(u, { timeoutMs }) }));
-    for (const { u, res } of fetched) {
-      if (res.ok) assetBodies.set(u, { contentType: res.contentType, body: res.body });
+    const fetched = await mapLimit(retry, 6, async (u) => ({ u, got: await fetchViaBrowser(u) }));
+    for (const { u, got } of fetched) {
+      if (got && !looksLikeErrorPage(got, u)) assetBodies.set(u, got);
     }
   }
 
-  // assign local asset files
+  // fetch assets referenced inside CSS files but never requested by the
+  // browser (e.g. font fallback formats like .eot/.ttf that a Chromium
+  // page never downloads, leaving dead relative paths in the CSS)
+  if (assetBodies.size < maxAssets) {
+    const cssRefs = [];
+    for (const [url, info] of assetBodies) {
+      if (!String(info.contentType || '').includes('text/css') || !info.body) continue;
+      for (const m of info.body.toString('utf8').matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
+        if (m[2].startsWith('data:')) continue;
+        const abs = normalizeUrl(m[2], url);
+        if (abs && isHttp(abs) && !assetBodies.has(abs) && !cssRefs.includes(abs)) cssRefs.push(abs);
+      }
+    }
+    const wanted = cssRefs.slice(0, maxAssets - assetBodies.size);
+    const fetched = await mapLimit(wanted, 6, async (u) => ({ u, got: await fetchViaBrowser(u) }));
+    for (const { u, got } of fetched) {
+      if (got && !looksLikeErrorPage(got, u)) assetBodies.set(u, got);
+    }
+  }
+  await retryContext.close();
+  await browser.close();
+
+  // assign local asset files: only assets whose body we actually hold,
+  // so generated pages never reference files that were not written
   const assetFiles = new Map(); // url -> path under public/
-  for (const [url, info] of assetBodies) assetFiles.set(url, assetPath(url, info.contentType, 'assets'));
+  for (const [url, info] of assetBodies) {
+    if (info.body) assetFiles.set(url, assetPath(url, info.contentType, 'assets'));
+  }
 
   const styleTexts = [...new Set(pages.filter((p) => p.ok).flatMap((p) => p.styleTexts || []))];
   return {
