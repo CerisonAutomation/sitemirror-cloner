@@ -3,7 +3,9 @@
 // components with typed props, JSON page data, global CSS, and public assets.
 
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
+import { normalizeUrl } from 'sitemirror-mcp/util';
 import { routePath, appDirFor } from './routes.js';
 import { buildRewriteMaps, rewriteBlockHtml, rewriteSlotValue, rewriteAssetCss } from './links.js';
 import { skeletonToJsx } from './components.js';
@@ -100,6 +102,11 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang={site.lang || 'en'}>
+      <head>
+        {(site.stylesheets ?? []).map((href: string) => (
+          <link key={href} rel="stylesheet" href={href} />
+        ))}
+      </head>
       <body>
         ${hasHeader ? '<Header {...((site.header?.props ?? {}) as any)} />' : ''}
         {children}
@@ -162,7 +169,14 @@ async function writeAssets(outDir, capture) {
     let body = asset.body;
     const type = String(asset.contentType || '');
     if (type.includes('text/css') || /\.css$/i.test(asset.file)) {
-      body = Buffer.from(rewriteAssetCss(body.toString('utf8'), assetMap), 'utf8');
+      // rewrite asset refs (resolving relative urls against the CSS location)
+      // and drop @import lines whose target we downloaded as its own file
+      let css = rewriteAssetCss(body.toString('utf8'), assetMap, asset.url);
+      css = css.replace(/@import\s+(?:url\(\s*)?['"]?([^;'"]+)['"]?\s*\)?\s*;/gi, (whole, target) => {
+        const abs = target.includes(':/') ? target : normalizeUrl(target, asset.url);
+        return abs && assetMap.has(abs) ? '' : whole;
+      });
+      body = Buffer.from(css, 'utf8');
     }
     await fs.writeFile(full, body);
     bytes += body.length;
@@ -170,17 +184,25 @@ async function writeAssets(outDir, capture) {
   return { assetMap, assetBytes: bytes };
 }
 
-function collectCss(capture, assetMap) {
-  const parts = [];
+/** Stylesheets of the site, in captured order, as public paths. */
+function stylesheetList(capture, outDir) {
+  const out = [];
+  // page-level inline <style> blocks (often the compiled Tailwind of the site)
+  // also ship as a static file so no site CSS passes through the app's build
+  const inline = (capture.styleTexts || []).join('\n\n').trim();
+  if (inline) {
+    const file = 'sitemirror/inline-styles.css';
+    fsSync.mkdirSync(path.join(outDir, 'public', 'sitemirror'), { recursive: true });
+    fsSync.writeFileSync(path.join(outDir, 'public', file), inline.slice(0, 4 * 1024 * 1024));
+    out.push('/' + file);
+  }
   for (const asset of capture.assets) {
     const type = String(asset.contentType || '');
-    if (!(type.includes('text/css') || /\.css$/i.test(asset.file)) || !asset.body) continue;
-    let css = rewriteAssetCss(asset.body.toString('utf8'), assetMap);
-    css = css.replace(/@import\s+(?:url\(\s*)?['"]?[^;'"]*assets\/[^;'"]*['"]?\s*\)?\s*;/gi, '');
-    parts.push(`/* ${asset.file} */\n${css}`);
+    if (type.includes('text/css') || /\.css$/i.test(asset.file)) {
+      if (asset.file && !out.includes('/' + asset.file)) out.push('/' + asset.file);
+    }
   }
-  for (const style of capture.styleTexts || []) parts.push(style);
-  return parts.join('\n\n').slice(0, 4 * 1024 * 1024);
+  return out;
 }
 
 /** Build the whole Next.js project from a capture result. */
@@ -238,6 +260,7 @@ export async function generateApp(capture, options = {}) {
     title: okPages[0]?.title || capture.origin,
     description: okPages[0]?.description || '',
     lang: okPages[0]?.lang || 'en',
+    stylesheets: stylesheetList(capture, outDir),
     header: plan.siteProps.header || null,
     footer: plan.siteProps.footer || null,
     generatedBy: `sitemirror-cloner ${GENERATED_VERSION}`
@@ -262,8 +285,9 @@ export async function generateApp(capture, options = {}) {
   const hasHeader = Boolean(plan.siteProps.header);
   const hasFooter = Boolean(plan.siteProps.footer);
   await fs.writeFile(path.join(outDir, 'app', 'layout.tsx'), layoutTsx(hasHeader, hasFooter));
-  const css = collectCss(capture, new Map([...maps.assetMap.entries()].map(([k, v]) => [k, v])));
-  await fs.writeFile(path.join(outDir, 'app', 'globals.css'), css || '/* no stylesheets found */\n');
+  // all site CSS ships as static files linked from the layout (see
+  // site.stylesheets); globals.css stays empty on purpose
+  await fs.writeFile(path.join(outDir, 'app', 'globals.css'), '/* site styles load as static stylesheets */\n');
 
   // project scaffolding
   await fs.writeFile(path.join(outDir, 'package.json'), appPackageJson());
