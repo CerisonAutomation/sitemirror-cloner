@@ -54,7 +54,7 @@ export async function designTokens({ url, maxStylesheets = 10, timeoutMs = 20000
   const title = rawTitle ? rawTitle.replace(/&#0?38;|&amp;/g, '&').replace(/&quot;/g, '"') : null;
   const lang = (html.match(/<html[^>]*\blang=["']?([\w-]+)/i) || [])[1] || null;
   const themeColor = (html.match(/<meta[^>]+name=["']theme-color["'][^>]*content=["']([^"']+)/i) || [])[1] || null;
-  const description = (html.match(/<meta[^>]+name=["']description["'][^>]*content=["']([^"]*)["']/i) || [])[1] || null;
+  const description = (html.match(/<meta[^>]+name=["']description["'][^>]*content=["']([^"']*)["']/i) || [])[1] || null;
   if (themeColor) bump(buckets.colors, themeColor.toLowerCase(), 3);
 
   const styleBlocks = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]);
