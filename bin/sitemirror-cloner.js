@@ -30,6 +30,8 @@ function parseArgs(argv) {
   return args;
 }
 
+const freePort = () => 30000 + Math.floor(Math.random() * 20000);
+
 async function waitForServer(url, timeoutMs = 90000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -49,7 +51,7 @@ async function main() {
   if (command === 'verify') {
     const appDir = path.resolve(args._[1] || '.');
     const report = JSON.parse(await fs.readFile(path.join(appDir, 'clone-report.json'), 'utf8'));
-    const port = 3117;
+    const port = freePort();
     const liveBaseUrl = args['live-url'] || report.origin;
     const child = spawn('npx', ['next', 'start', '-p', String(port)], { cwd: appDir, stdio: 'inherit' });
     try {
@@ -99,7 +101,7 @@ async function main() {
   await run('npx', ['next', 'build'], { cwd: outDir });
 
   console.log('[4/4] verifying ...');
-  const port = 3118;
+  const port = freePort();
   const child = spawn('npx', ['next', 'start', '-p', String(port)], { cwd: outDir, stdio: 'inherit' });
   try {
     if (!(await waitForServer(`http://127.0.0.1:${port}/`))) throw new Error('generated app did not start');
