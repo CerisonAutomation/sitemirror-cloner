@@ -3,6 +3,7 @@
 // so the URLs we replace are absolute and unambiguous.
 
 import { routePath } from './routes.js';
+import { normalizeUrl } from 'sitemirror-mcp/util';
 
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -69,9 +70,10 @@ function rewriteSrcset(value, assetMap) {
     .join(', ');
 }
 
-function rewriteCssBlock(css, assetMap) {
+function rewriteCssBlock(css, assetMap, baseUrl) {
   return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (whole, quote, raw) => {
-    const mapped = assetMap.get(raw) || assetMap.get(raw.trim());
+    const mapped = assetMap.get(raw) || assetMap.get(raw.trim())
+      || (baseUrl ? assetMap.get(normalizeUrl(raw, baseUrl)) : null);
     if (!mapped) return whole;
     return `url(${quote || ''}${mapped}${quote || ''})`;
   });
@@ -86,7 +88,7 @@ function rewriteCssBlock(css, assetMap) {
 export function rewriteBlockHtml(html, { routeMap, assetMap }, pageUrl) {
   let out = replaceExactAttr(html, ['src', 'poster', 'data', 'data-src', 'data-bg', 'data-background'], assetMap);
   out = out.replace(/(\ssrcset\s*=\s*")([^"]*)(")/gi, (whole, head, value, tail) => head + rewriteSrcset(value, assetMap) + tail);
-  out = out.replace(/(\sstyle\s*=\s*")([^"]*)(")/gi, (whole, head, css, tail) => head + rewriteCssBlock(css, assetMap) + tail);
+  out = out.replace(/(\sstyle\s*=\s*")([^"]*)(")/gi, (whole, head, css, tail) => head + rewriteCssBlock(css, assetMap, pageUrl) + tail);
   out = out.replace(/(\shref\s*=\s*")([^"]*)(")/gi, (whole, head, value, tail) => {
     const mapped = mapLinkHref(value, routeMap);
     // Keep anchors to external sites and pure hashes as they are.
@@ -95,9 +97,9 @@ export function rewriteBlockHtml(html, { routeMap, assetMap }, pageUrl) {
   return out;
 }
 
-/** Rewrite one CSS file body to local asset urls. */
-export function rewriteAssetCss(css, assetMap) {
-  return rewriteCssBlock(css, assetMap);
+/** Rewrite one CSS file body to local asset urls, resolving relative refs. */
+export function rewriteAssetCss(css, assetMap, cssUrl) {
+  return rewriteCssBlock(css, assetMap, cssUrl);
 }
 
 /** Rewrite slot values captured from the DOM (link hrefs, asset urls). */

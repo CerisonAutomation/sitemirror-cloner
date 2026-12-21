@@ -72,14 +72,16 @@ export async function mapLimit(items, limit, worker) {
   return out;
 }
 
-export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024 } = {}) {
+export const CHROME_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {} } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       redirect: 'follow',
       signal: controller.signal,
-      headers: { 'user-agent': UA, accept: '*/*' }
+      headers: { 'user-agent': UA, accept: '*/*', ...headers }
     });
     const buffer = Buffer.from(await res.arrayBuffer());
     if (buffer.length > maxBytes) {
