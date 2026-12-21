@@ -1,0 +1,49 @@
+{
+  "name": "sitemirror-cloner",
+  "version": "1.0.0",
+  "description": "Turn authorized public websites into editable Next.js App Router projects.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "bin": {
+    "sitemirror-cloner": "bin/sitemirror-cloner.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "templates/",
+    "packages/sitemirror-mcp/src/",
+    "packages/sitemirror-mcp/LICENSE",
+    "README.md",
+    "LICENSE",
+    "SKILL.md"
+  ],
+  "scripts": {
+    "clone": "node bin/sitemirror-cloner.js",
+    "verify": "node bin/sitemirror-cloner.js verify",
+    "test": "node --test test/*.test.js && npm test --workspace sitemirror-mcp && npm run selftest --workspace sitemirror-mcp",
+    "test:e2e": "node scripts/e2e.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CerisonAutomation/sitemirror-cloner.git"
+  },
+  "dependencies": {
+    "sitemirror-mcp": "*",
+    "ipaddr.js": "2.3.0",
+    "parse-srcset": "1.0.2",
+    "pixelmatch": "7.1.0",
+    "playwright": "1.66.1",
+    "pngjs": "7.0.0",
+    "postcss": "8.5.6",
+    "postcss-value-parser": "4.2.0",
+    "robots-parser": "3.0.1",
+    "saxes": "6.0.0",
+    "undici": "7.28.0"
+  }
+}
