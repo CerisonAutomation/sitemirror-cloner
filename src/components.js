@@ -30,12 +30,24 @@ const ATTR_MAP = new Map(Object.entries({
   usemap: 'useMap',
   'accept-charset': 'acceptCharset',
   'http-equiv': 'httpEquiv',
-  'xlink:href': 'xlinkHref'
+  'xlink:href': 'xlinkHref',
+  itemid: 'itemID',
+  itemprop: 'itemProp',
+  itemref: 'itemRef',
+  itemscope: 'itemScope',
+  itemtype: 'itemType'
 }));
 
 function camel(name) {
   return name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 }
+
+// HTML attributes that are valid as bare boolean JSX attributes.
+const BOOLEAN_ATTRS = new Set([
+  'disabled', 'checked', 'required', 'multiple', 'readOnly', 'selected', 'open', 'autoFocus',
+  'hidden', 'controls', 'loop', 'muted', 'playsInline', 'noValidate', 'formNoValidate',
+  'itemscope', 'itemScope', 'reversed', 'default'
+]);
 
 function parseStyleAttr(css) {
   const out = [];
@@ -75,7 +87,7 @@ function renderAttrs(raw) {
     const token = value.match(/^\{\{[at]:([\w.]+)\}\}$/);
     if (token) attrs.push(`${name}={${token[1]}}`);
     else if (/^(tabIndex|size|rows|cols|span|start|colSpan|rowSpan|maxLength|minLength)$/.test(name) && /^\d+$/.test(value)) attrs.push(`${name}={${value}}`);
-    else if (value === '') attrs.push(name);
+    else if (value === '' && BOOLEAN_ATTRS.has(name)) attrs.push(name);
     else attrs.push(`${name}="${value.replace(/&quot;/g, '"').replace(/"/g, '&quot;')}"`);
   }
   return attrs;
