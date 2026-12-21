@@ -1,0 +1,72 @@
+# sitemirror-cloner
+
+Turns a public website into an editable Next.js App Router project. Clean-room build, MIT licensed (Copyright (c) 2026 CerisonAutomation).
+
+This is our own tool. It was written from scratch; it does not contain code from any PolyForm-licensed project. The older crawler we own, `sitemirror-mcp` (MIT), ships as a workspace package under `packages/sitemirror-mcp` and provides the URL helpers, asset naming and its MCP server.
+
+## What it does
+
+`sitemirror-cloner <url>` runs four steps:
+
+1. **Enumerate routes** - sitemap.xml (including sitemap indexes) plus a same-origin link crawl of rendered pages.
+2. **Capture rendered pages** - headless Chromium (Playwright), so JavaScript-driven sites come through. Every asset response (CSS, JS, images, fonts, media) is captured.
+3. **Generate a Next.js app** - one route folder per page (including paths like `/service/bank-accountopening/`), a shared layout with the site's header and footer, `app/globals.css` with all site CSS rewritten to local paths, downloaded assets in `public/assets/`, and page content as typed data in `data/pages/*.json`. Page content renders through **reusable section components**: the capturer detects repeated sections and repeated child patterns (card grids, list items) and generates one component per section type with props for anything that varies between pages. Local fonts come from the rewritten `@font-face` rules.
+4. **Verify** - a content-fidelity check (normalized text similarity of live page vs clone) and a visual diff (full-page screenshots of live vs clone at 1440px and 390px, compared with pixelmatch), with a per-page pass/fail summary written to `verify-report.json`.
+
+Optional: `--puck` also emits a Puck-compatible config (`puck/config.tsx`) and page data (`puck/page-data.json`) for [@puckeditor/core](https://puckeditor.com), following the official docs.
+
+## Install and use
+
+```bash
+npm install
+npm run clone -- https://example.com ./cloned-site
+# or:
+npx sitemirror-cloner https://example.com ./cloned-site
+```
+
+Options:
+
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `--max-pages N` | pages to capture | 20 |
+| `--max-depth N` | crawl depth | 2 |
+| `--max-assets N` | asset cap | 800 |
+| `--puck` | emit Puck config + page data | off |
+| `--verify` | built into the main run | on |
+
+The generated app is a normal Next.js project:
+
+```bash
+cd cloned-site
+npm install
+npm run dev       # http://localhost:3000
+npm run build && npm start
+```
+
+Verify an existing generated app (must be built first):
+
+```bash
+npm run verify -- ./cloned-site
+```
+
+## Tests
+
+```bash
+npm test          # unit tests (routes, links, section planning, JSX) + sitemirror-mcp package tests
+npm run test:e2e  # full pipeline against https://eleventy-base-blog.netlify.app
+```
+
+## Agents
+
+`SKILL.md` (copies at `.claude/skills/sitemirror-cloner/SKILL.md` and `.codex/skills/sitemirror-cloner/SKILL.md`) walks an agent through the pipeline: what each script does, how to read the reports, and how to fix common failures (playwright browsers missing, low fidelity scores, build errors in generated JSX).
+
+## Limits
+
+- Interactive behaviour (client-side JS, forms, search) is captured as static markup, not reimplemented. Buttons and scripts are stripped.
+- Pages that differ structurally get their own component; heavy reuse needs sites with genuinely repeated sections.
+- Fidelity scores are a guide, not a guarantee; check `verify-report.json` and the screenshots.
+- Client-side-rendered SPAs are captured after network idle; content behind auth or lazy-loaded below the fold may be missed.
+
+## Licence and courtesy note
+
+MIT - see `LICENSE` (Copyright (c) 2026 CerisonAutomation) and `packages/sitemirror-mcp/LICENSE` for the upstream package. Clone only what you may copy: the cloned site's content and design remain the property of their owner. Publish a clone only if you have the right to use it.
