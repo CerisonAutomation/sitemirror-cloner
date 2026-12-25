@@ -36,6 +36,7 @@ export function sanitizeElement(el) {
     if (name.startsWith('on') || ['integrity', 'crossorigin', 'loading', 'fetchpriority', 'srcdoc', 'action', 'formaction', 'ping', 'autofocus'].includes(name) ||
         (['href', 'xlink:href', 'src', 'srcset', 'poster', 'data'].includes(name) && unsafeUrl)) el.removeAttribute(attr.name);
   }
+  for (const node of [...el.childNodes]) if (node.nodeType === 8) node.remove();
   for (const child of [...el.children]) {
     if (!sanitizeElement(child)) child.remove();
   }

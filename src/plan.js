@@ -66,7 +66,7 @@ export function planComponents(blocks) {
     const kind = first.role === 'header' ? 'header' : first.role === 'footer' ? 'footer' : 'section';
     let base = componentNameFromSig(first.sig, 'Section');
     if (kind !== 'section') base = kind === 'header' ? 'Header' : 'Footer';
-    const name = uniqueName(base, used);
+    const name = uniqueName(/^[A-Za-z_$][\w$]*$/.test(base) ? base : `Section${base.replace(/[^A-Za-z0-9]/g, "")}`, used);
     const groupsById = new Map();
     first.groups.forEach((g) => {
       const id = String(Number(g.id.replace(/\D/g, '')));
@@ -153,5 +153,5 @@ export function planComponents(blocks) {
 }
 
 function escapeLiteral(value) {
-  return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\{/g, '&#123;').replace(/\}/g, '&#125;');
 }

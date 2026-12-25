@@ -50,3 +50,5 @@ PASS needs text >= 0.8 per page and visual match (1 - diff ratio) >= 0.65 at bot
 ## Courtesy
 
 Clone only what you may copy. The cloned content and design stay the property of their owner.
+
+Generated apps are intentionally static study copies: external/uncaptured resource URLs are neutralized, scripts/hydration/connect/forms/frames are disabled by response policy, and verification checks served policy headers. Do not remove the CSP or claim interactive reproduction without independent security and behavior validation.

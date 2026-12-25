@@ -110,9 +110,29 @@ export function diffRatio(pngA, pngB) {
   return (mismatched + unmatched) / (overlap + unmatched);
 }
 
+// The generated app is intentionally static. Reject missing or weaker policy
+// headers rather than calling a visually equivalent but unsafe clone a pass.
+export function verifyStaticPolicy(headers = {}) {
+  const policies = new Map();
+  for (const directive of String(headers.csp || '').toLowerCase().split(';')) {
+    const [key, ...values] = directive.trim().split(/\s+/);
+    if (!key) continue;
+    if (policies.has(key)) return false;
+    policies.set(key, values.sort().join(' '));
+  }
+  const expected = {
+    'default-src': "'none'", 'script-src': "'none'", 'connect-src': "'none'", 'form-action': "'none'",
+    'frame-src': "'none'", 'object-src': "'none'", 'base-uri': "'none'", 'frame-ancestors': "'none'",
+    'img-src': "'self' data:", 'font-src': "'self' data:", 'style-src': "'self' 'unsafe-inline'", 'media-src': "'self'"
+  };
+  return headers.nosniff?.toLowerCase() === 'nosniff' && headers.referrer?.toLowerCase() === 'no-referrer' &&
+    policies.size === Object.keys(expected).length && Object.entries(expected).every(([key, value]) => policies.get(key) === value.split(' ').sort().join(' '));
+}
+
 /** Compare the live site against a running clone: text + screenshots. */
-export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths = [1440, 390], textThreshold = 0.8, visualThreshold = 0.35 }) {
+export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, sourceUrls = {}, widths = [1440, 390], textThreshold = 0.8, visualThreshold = 0.35 }) {
   if (!Array.isArray(routes) || routes.length === 0 || routes.length > 200) throw new Error('Verification requires at least one route');
+  if (routes.some(route => typeof route !== 'string' || !/^\/(?!\/)/.test(route) || /[?#\\]/.test(route))) throw new Error('Verification routes must be local absolute paths');
   if (!Array.isArray(widths) || widths.length === 0 || widths.length > 4 || widths.some((width) => !Number.isInteger(width) || width < 1 || width > 3840)) {
     throw new Error('Verification requires positive integer viewport widths at most 3840px (max four)');
   }
@@ -136,8 +156,17 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
     const page = await browser.newPage();
     for (const route of routes) {
       remaining();
-      const liveUrl = new URL(route, liveBaseUrl).toString();
-      const localUrl = baseUrl.replace(/\/+$/, '') + route;
+      const source = sourceUrls[route] ? new URL(sourceUrls[route]) : null;
+      const live = new URL(liveBaseUrl);
+      // Set pathname, do not resolve a potentially protocol-relative URL.
+      live.pathname = source?.pathname ?? route;
+      live.search = source?.search ?? '';
+      live.hash = '';
+      const liveUrl = live.toString();
+      const local = new URL(baseUrl);
+      local.pathname = route;
+      local.search = ''; local.hash = '';
+      const localUrl = local.toString();
       const entry = { route, liveUrl, localUrl, checks: {} };
       // text fidelity
       const [liveRes, localRes] = await Promise.all([
@@ -145,6 +174,7 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
         fetchResource(localUrl, { timeoutMs: remaining(), maxBytes: 2 * 1024 * 1024, budget: textBudget, allowedLocalOrigin: new URL(baseUrl).origin })
       ]);
       textBudget.consume();
+      entry.checks.security = { pass: localRes.ok && verifyStaticPolicy(localRes.securityHeaders) };
       if (liveRes.ok && localRes.ok) {
         const score = textSimilarity(stripHtml(liveRes.body.toString('utf8')), stripHtml(localRes.body.toString('utf8')));
         entry.checks.text = { score, pass: score >= textThreshold };
@@ -163,7 +193,7 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
           entry.checks.visual.push({ width, ratio: 1, pass: false, error: String(e.message || e).slice(0, 160) });
         }
       }
-      entry.pass = entry.checks.text.pass && entry.checks.visual.every((v) => v.pass);
+      entry.pass = entry.checks.security.pass && entry.checks.text.pass && entry.checks.visual.every((v) => v.pass);
       results.push(entry);
     }
   } finally {
@@ -186,7 +216,7 @@ export function summarizeVerification(result) {
   for (const p of result.pages) {
     const t = p.checks.text?.score?.toFixed(3) ?? 'n/a';
     const v = p.checks.visual.map((x) => `${x.width}px:${(1 - x.ratio).toFixed(3)}`).join(' ');
-    lines.push(`${p.pass ? 'PASS' : 'FAIL'}  ${p.route}  text=${t}  visualMatch=${v}`);
+    lines.push(`${p.pass ? 'PASS' : 'FAIL'}  ${p.route}  text=${t}  staticPolicy=${p.checks.security?.pass ? "PASS" : "FAIL"}  visualMatch=${v}`);
   }
   lines.push(`Summary: ${result.totals.passed}/${result.totals.pages} pages passed (text>=${result.textThreshold}, visualMatch>=${1 - result.visualThreshold})`);
   return lines.join('\n');

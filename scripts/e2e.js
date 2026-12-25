@@ -6,6 +6,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import { startNextPreview } from '../src/next-preview.js';
+import { verifyStaticPolicy } from '../src/verify.js';
 
 const OUT = process.env.E2E_OUT || path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'sitemirror-e2e-')), 'app');
 
@@ -47,6 +49,17 @@ async function main() {
     const verify = JSON.parse(await fs.readFile(path.join(OUT, 'verify-report.json'), 'utf8'));
     console.log(JSON.stringify({ totals: report.totals, verified: verify.totals }, null, 2));
     if (local && (report.totals.pages !== 2 || verify.totals.pages !== 2)) throw new Error('Synthetic fixture must capture and verify both routes');
+    // Verify actual server headers on both generated routes independently.
+    const preview = await startNextPreview(OUT);
+    try {
+      for (const {route} of report.pages) {
+        const response = await fetch(new URL(route, preview.baseUrl), {signal:AbortSignal.timeout(10000)});
+        const headers = {csp:response.headers.get('content-security-policy'), nosniff:response.headers.get('x-content-type-options'), referrer:response.headers.get('referrer-policy')};
+        if (!response.ok || !verifyStaticPolicy(headers)) throw new Error(`Static response policy failed: ${route}`);
+        await response.body?.cancel();
+        console.log(`PASS actual generated static policy: ${route}`);
+      }
+    } finally { await preview.stop(); }
     process.exitCode = verify.totals.failed ? 1 : 0;
   } finally { await local?.close(); }
 }

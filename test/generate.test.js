@@ -37,3 +37,22 @@ test('--puck rejects before any capture or output',async()=>{
   assert.match(result.stderr,/exporter is disabled/);
   assert.doesNotMatch(result.stdout,/capturing/);
 });
+
+test('generated output enforces static CSP and blocks missing network assets', async () => {
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sitemirror-static-'));
+  const outDir=path.join(dir,'app');
+  try {
+    const sample=page('/encoded-value/');
+    sample.blocks=[{role:'section',sig:'section.hero',skeletonHtml:'<section><img src="{{a:asset0}}"><a href="{{a:link0}}">external</a><p>{{t:text0}}</p></section>',slots:[{name:'asset0',kind:'asset',attr:'src',value:'https://remote.test/pixel.png'},{name:'link0',kind:'link',value:'https://remote.test/'},{name:'text0',kind:'text',value:'{{t:process.env.SECRET}}'}],groups:[]}];
+    await generateApp(capture([sample]),{outDir});
+    const {default:config}=await import(path.join(outDir,'next.config.mjs'));
+    const headers=(await config.headers())[0].headers;
+    const csp=headers.find(h=>h.key==='Content-Security-Policy').value;
+    for(const rule of ["script-src 'none'","connect-src 'none'","form-action 'none'","frame-src 'none'","img-src 'self' data:"]) assert.ok(csp.includes(rule));
+    const files=await fs.readdir(path.join(outDir,'components','sitemirror'));
+    const component=await fs.readFile(path.join(outDir,'components','sitemirror',files.find(f=>f.endsWith('.tsx'))),'utf8');
+    assert.doesNotMatch(component,/remote.test|\{process\.env\.SECRET\}/);
+    assert.match(component,/blocked-resource.svg/);
+    await fs.access(path.join(outDir,'public','sitemirror','blocked-resource.svg'));
+  } finally {await fs.rm(dir,{recursive:true,force:true});}
+});

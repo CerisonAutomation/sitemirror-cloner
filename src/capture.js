@@ -10,8 +10,9 @@ import { pageExtractSource } from './extract.js';
 import { ensurePw } from './pwpath.js';
 
 /** HTML error pages and arbitrary documents are not static assets. */
-function looksLikeErrorPage(got) {
-  return String(got.contentType || '').toLowerCase().includes('text/html');
+function allowedStaticAsset(got) {
+  const type = String(got.contentType || '').split(';')[0].trim().toLowerCase();
+  return /^(image|font|audio|video)\//.test(type) || ['text/css','application/font-woff','application/font-woff2','application/vnd.ms-fontobject','application/x-font-ttf','application/x-font-opentype'].includes(type);
 }
 
 async function fetchSitemaps(origin, { remaining, budget }) {
@@ -77,6 +78,7 @@ export async function capturePage(browser, pageUrl, { timeoutMs = 25000, maxAsse
     const run = async () => {
       const response = await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: remainingTime(deadline) });
       const status = response?.status() || 0;
+      if (response?.url && new URL(response.url()).origin !== new URL(pageUrl).origin) throw new Error('Rendered page navigated outside the approved origin');
       if (status < 200 || status >= 300) return { ok: false, url: pageUrl, status, error: `HTTP ${status || 'no response'}` };
       // A slow analytics request should not force a second navigation.
       if (page.waitForLoadState) await page.waitForLoadState('networkidle', { timeout: Math.min(2000, remainingTime(deadline)) }).catch(() => {});
@@ -193,7 +195,7 @@ export async function captureSite(options = {}) {
       });
       assetBudget.consume();
       for (const { url, res } of results) {
-        if (res.ok && !looksLikeErrorPage(res)) assetBodies.set(url, { contentType: res.contentType, body: res.body });
+        if (res.ok && allowedStaticAsset(res)) assetBodies.set(url, { contentType: res.contentType, body: res.body });
       }
     }
   };

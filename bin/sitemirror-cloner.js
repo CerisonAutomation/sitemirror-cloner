@@ -42,7 +42,7 @@ async function main() {
     const liveBaseUrl = args['live-url'] || report.origin;
     const preview = await startNextPreview(appDir);
     try {
-      const result = await verifySite({ appDir, baseUrl: preview.baseUrl, liveBaseUrl, routes: report.pages.map((p) => p.route) });
+      const result = await verifySite({ appDir, baseUrl: preview.baseUrl, liveBaseUrl, routes: report.pages.map((p) => p.route), sourceUrls: Object.fromEntries(report.pages.map(p => [p.route,p.url])) });
       if (preview.child.exitCode !== null || preview.child.signalCode !== null) throw new Error('Next verification process exited');
       await fs.writeFile(path.join(appDir, 'verify-report.json'), JSON.stringify(result, null, 2));
       console.log(summarizeVerification(result));
@@ -75,16 +75,17 @@ async function main() {
   console.log('[3/4] installing + building the generated app ...');
   const run = (cmd, cmdArgs, opts = {}) => new Promise((resolve, reject) => {
     const child = spawn(cmd, cmdArgs, { stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' }, ...opts });
-    child.on('error', reject);
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`))));
+    const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error(`${cmd} exceeded the three-minute build/install deadline`)); }, 180000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', (code, signal) => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code ?? signal}`)); });
   });
-  await run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: outDir });
+  await run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--fetch-retries', '0', '--fetch-timeout', '45000'], { cwd: outDir });
   await run(process.execPath, [path.resolve(outDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'build'], { cwd: outDir });
 
   console.log('[4/4] verifying ...');
   const preview = await startNextPreview(outDir);
   try {
-    const result = await verifySite({ appDir: outDir, baseUrl: preview.baseUrl, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route) });
+    const result = await verifySite({ appDir: outDir, baseUrl: preview.baseUrl, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route), sourceUrls: Object.fromEntries(report.pages.map(p => [p.route,p.url])) });
     if (preview.child.exitCode !== null || preview.child.signalCode !== null) throw new Error('Next verification process exited');
     await fs.writeFile(path.join(outDir, 'verify-report.json'), JSON.stringify(result, null, 2));
     console.log(summarizeVerification(result));

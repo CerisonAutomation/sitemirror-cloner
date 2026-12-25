@@ -188,7 +188,8 @@ export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 10
       }
       const body = await readBoundedBody(res, maxBytes, budget);
       return { ok: true, url, finalUrl: target.toString(), status: res.status,
-        contentType: res.headers.get('content-type') || '', body };
+        contentType: res.headers.get('content-type') || '', body,
+        securityHeaders: { csp: res.headers.get('content-security-policy'), nosniff: res.headers.get('x-content-type-options'), referrer: res.headers.get('referrer-policy') } };
     }
     throw new Error('Too many redirects');
   } catch (error) {

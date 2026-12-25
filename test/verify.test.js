@@ -42,3 +42,14 @@ test('screenshot allocation rejects oversized PNG dimensions before decoding', a
   assert.doesNotThrow(()=>assertScreenshotSize(1440,8000));
   for (const [w,h] of [[1440,12001],[4097,100],[3840,10000],[0,1],[1,Infinity]]) assert.throws(()=>assertScreenshotSize(w,h),/Screenshot exceeds/);
 });
+
+test('visual success cannot replace exact generated static CSP and security headers', async () => {
+  const {verifyStaticPolicy}=await import('../src/verify.js');
+  const headers={csp:"default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'",nosniff:'nosniff',referrer:'no-referrer'};
+  assert.equal(verifyStaticPolicy(headers),true);
+  assert.equal(verifyStaticPolicy({}),false);
+  assert.equal(verifyStaticPolicy({...headers,csp:headers.csp.replace("script-src 'none'","script-src 'self'")}),false);
+  assert.equal(verifyStaticPolicy({...headers,csp:headers.csp+"; script-src https://other.test"}),false);
+  assert.equal(verifyStaticPolicy({...headers,csp:headers.csp+"; script-src-elem https://other.test"}),false);
+  assert.equal(verifyStaticPolicy({...headers,nosniff:null}),false);
+});

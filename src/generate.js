@@ -5,7 +5,6 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import { normalizeUrl } from 'sitemirror-mcp/util';
 import { routePath, appDirFor } from './routes.js';
 import { buildRewriteMaps, rewriteBlockHtml, rewriteSlotValue, rewriteAssetCss } from './links.js';
 import { skeletonToJsx } from './components.js';
@@ -14,9 +13,14 @@ import { planComponents } from './plan.js';
 const GENERATED_VERSION = '1.0.0';
 
 function componentFile(component) {
+  if (!/^[A-Za-z_$][\w$]*$/.test(component.name) ||
+      component.props.some(p => !/^(?:text|heading|asset|link|items)\d+$/.test(p.name))) {
+    throw new Error('Invalid generated component identifier');
+  }
   const jsx = skeletonToJsx(
     component.skeletonHtml,
-    new Map(component.groups.map((g) => [g.id, { itemSkeletonHtml: g.itemSkeletonHtml, propName: g.propName }]))
+    new Map(component.groups.map((g) => [g.id, { itemSkeletonHtml: g.itemSkeletonHtml, propName: g.propName, itemNames: g.itemNames }])),
+    new Set(component.props.map(p => p.name))
   ).trim();
   const usesFragment = jsx.includes('<Fragment');
   const lines = [];
@@ -173,11 +177,7 @@ async function writeAssets(outDir, capture) {
     if (type.includes('text/css') || /\.css$/i.test(asset.file)) {
       // rewrite asset refs (resolving relative urls against the CSS location)
       // and drop @import lines whose target we downloaded as its own file
-      let css = rewriteAssetCss(body.toString('utf8'), assetMap, asset.url);
-      css = css.replace(/@import\s+(?:url\(\s*)?['"]?([^;'"]+)['"]?\s*\)?\s*;/gi, (whole, target) => {
-        const abs = target.includes(':/') ? target : normalizeUrl(target, asset.url);
-        return abs && assetMap.has(abs) ? '' : whole;
-      });
+      const css = rewriteAssetCss(body.toString('utf8'), assetMap, asset.url);
       body = Buffer.from(css, 'utf8');
     }
     await fs.writeFile(full, body);
@@ -191,7 +191,8 @@ function stylesheetList(capture, outDir) {
   const out = [];
   // page-level inline <style> blocks (often the compiled Tailwind of the site)
   // also ship as a static file so no site CSS passes through the app's build
-  const inline = (capture.styleTexts || []).join('\n\n').trim();
+  const map = new Map([...capture.assetFiles].map(([url, file]) => [url, '/' + file]));
+  const inline = [...new Set(capture.pages.flatMap(page => (page.styleTexts || []).map(css => rewriteAssetCss(css, map, page.url))))].join('\n\n').trim();
   if (inline) {
     const file = 'sitemirror/inline-styles.css';
     fsSync.mkdirSync(path.join(outDir, 'public', 'sitemirror'), { recursive: true });
@@ -239,9 +240,9 @@ export async function generateApp(capture, options = {}) {
       const groups = (block.groups || []).map((g) => ({
         ...g,
         itemSkeletonHtml: rewriteBlockHtml(g.itemSkeletonHtml, maps, page.url),
-        items: (g.items || []).map((vals) => vals.map((v) => ({ ...v, value: rewriteSlotValue(v.value, maps, v.kind) })))
+        items: (g.items || []).map((vals) => vals.map((v) => ({ ...v, value: rewriteSlotValue(v.value, maps, v.kind, page.url, v.attr) })))
       }));
-      const slots = block.slots.map((s) => ({ ...s, value: rewriteSlotValue(s.value, maps, s.kind) }));
+      const slots = block.slots.map((s) => ({ ...s, value: rewriteSlotValue(s.value, maps, s.kind, page.url, s.attr) }));
       return { pageId: page.route, index: i, role: block.role, sig: block.sig, skeletonHtml, slots, groups };
     });
     for (const b of blocks) flat.push(b);
@@ -304,11 +305,18 @@ export async function generateApp(capture, options = {}) {
   // site.stylesheets); globals.css stays empty on purpose
   await fs.writeFile(path.join(outDir, 'app', 'globals.css'), '/* site styles load as static stylesheets */\n');
 
+  // Neutral local resource replaces uncaptured/unsafe automatic requests.
+  await fs.mkdir(path.join(outDir, 'public', 'sitemirror'), { recursive: true });
+  await fs.writeFile(path.join(outDir, 'public', 'sitemirror', 'blocked-resource.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"/>');
   // project scaffolding
   await fs.writeFile(path.join(outDir, 'package.json'), appPackageJson());
   await fs.copyFile(new URL('../templates/next-package-lock.json', import.meta.url), path.join(outDir, 'package-lock.json'));
   await fs.writeFile(path.join(outDir, 'tsconfig.json'), tsconfigJson());
-  await fs.writeFile(path.join(outDir, 'next.config.mjs'), "export default {};\n");
+  // Generated pages are deliberately SSR/static study copies. Hydration and
+  // automatic external requests are disabled; review before changing policy.
+  const csp = "default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'";
+  const headers = [{ key: 'Content-Security-Policy', value: csp }, {key:'X-Content-Type-Options', value:'nosniff'}, {key:'Referrer-Policy',value:'no-referrer'}];
+  await fs.writeFile(path.join(outDir, 'next.config.mjs'), `export default { poweredByHeader: false, async headers() { return [{source: '/:path*', headers: ${JSON.stringify(headers)}}]; } };\n`);
   await fs.writeFile(path.join(outDir, '.gitignore'), 'node_modules/\n.next/\nnext-env.d.ts\n*.tsbuildinfo\n');
   await fs.writeFile(path.join(outDir, 'README.md'), [
     '# Cloned site',
@@ -322,7 +330,8 @@ export async function generateApp(capture, options = {}) {
     '```',
     '',
     'The copied site content and design remain the property of their owner.',
-    'Publish this clone only if you have the right to use it.'
+    'Publish this clone only if you have the right to use it.',
+    'Generated pages are static study copies. A restrictive response CSP disables scripts, forms, frames and external resource requests; interactive hydration and HMR are intentionally unavailable. Review content and security before modifying the policy.'
   ].join('\n') + '\n');
 
   const report = {
@@ -332,7 +341,7 @@ export async function generateApp(capture, options = {}) {
     origin: capture.origin,
     outDir,
     createdAt: new Date().toISOString(),
-    pages: okPages.map((p) => ({ url: p.url, route: p.route, title: p.title, textLength: (p.text || '').length })),
+    pages: okPages.map((p) => ({ url: p.url, sourceRoute: p.route, route: appDirFor(p.route) ? '/' + appDirFor(p.route) + '/' : '/', title: p.title, textLength: (p.text || '').length })),
     failedPages: capture.pages.filter((p) => !p.ok).map((p) => ({ url: p.url, error: p.error })),
     components: plan.components.map((c) => ({ name: c.name, sig: c.sig, kind: c.kind, instances: c.instances, props: c.props.map((p) => p.name) })),
     totals: {
