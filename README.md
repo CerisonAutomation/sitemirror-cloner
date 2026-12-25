@@ -105,4 +105,11 @@ MIT - see `LICENSE` (Copyright (c) 2026 CerisonAutomation) and `packages/sitemir
 
 Static-output regression verification: 41/41 root tests, 16/16 MCP tests, 25/25 MCP stdio checks passed on Node 24.24.0. The browser compatibility run (Chromium 141.0.7390.37, not the matching Playwright 1.66.1 browser) captured both synthetic pages and emitted the generated Next application. The locked generated-app installation exceeded its three-minute deadline, so neither the new production build nor its served CSP/browser fidelity is claimed verified in that run. Re-run the local fixture with the matching browser and reachable package registry before release.
 
-Bounded clean offline retry: npm returned ENOTCACHED for the exact locked package `next@16.5.3` (`https://registry.npmjs.org/next/-/next-16.5.3.tgz`). The dependency and lockfile were not changed or bypassed. A reachable registry/cache for this exact tarball remains required for a clean generated build and full browser policy verification.
+**Resolved follow-up / full local E2E PASS (2026-12-25):** The exact `next@16.5.3` registry tarball (45,597,980 bytes) was fetched under a 60-second limit and its SHA-512 verified against the committed template lock before it was made available to npm's content cache. A new synthetic fixture run performed a fresh offline locked `npm ci --ignore-scripts` (29 packages; no reused node_modules), optimized Next 16.5.3 production build and TypeScript check. Generated lockfile SHA-256 matched the committed template: `ad11eb64f262e505fdb1d321205ef0972a59052caa419d42b0ff5c4ca9965ab2`.
+
+| Fixture route | Text score | Visual match 1440px | Visual match 390px | Served static policy |
+| --- | ---: | ---: | ---: | --- |
+| / | 1.000 | 0.996361 | 0.985779 | PASS |
+| /about/ | 1.000 | 0.997022 | 0.988279 | PASS |
+
+All 2/2 captures and 2/2 verifications passed, including an independently restarted production Next server that returned the required CSP, nosniff and no-referrer headers on both routes. The fixture generated two static pages, three components, two sections and one CSS asset. The actual E2E command exited zero using Node 24.24.0, npm 11.21.3, explicit Chromium 141.0.7390.37 headless-shell compatibility binary, and offline npm after cache seeding. The exact runtime source matched commit `edb720804202ab426102d42089ac75433649a46d` (documentation-only subsequent change). No external site was captured. A matching Playwright browser/hosted CI and broad site fidelity remain release gates; Chromium process and network isolation requirements are unchanged.
