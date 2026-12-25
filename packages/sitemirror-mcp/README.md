@@ -35,7 +35,7 @@ delete_clone   -> deletes a copy (needs confirm: "delete")
 
 ## Install
 
-Node 22 or newer and pinned dependencies.
+Node 22 or newer and pinned dependencies. MCP messages are limited to 128 KiB per JSON-RPC line; tool arguments are checked against declared types and one tool call may be active at a time.
 
 ```bash
 git clone https://github.com/CerisonAutomation/sitemirror-cloner.git
@@ -122,7 +122,7 @@ sitemap.txt           the pages that were copied
 ## Prove it works
 
 ```bash
-npm test              # 13 unit/security tests, synthetic localhost fixtures
+npm test              # 16 unit/security tests, synthetic localhost fixtures
 npm run selftest      # 25 end-to-end checks against a local fixture site
 node scripts/real-check.mjs https://example.com/
 ```
@@ -133,7 +133,7 @@ answers 200.
 
 ## How it works
 
-1. Fetch `robots.txt` once and keep its `Disallow` rules.
+1. Parse the start origin robots.txt using the pinned robots parser (user-agent, Allow/Disallow and wildcard rules). Missing 404/410 is allowed; other fetch failures refuse a page crawl. Check every page redirect against the start origin and robots rules. This page crawl policy is not a robots certification for third-party asset hosts.
 2. Breadth-first crawl, same origin only, bounded by pages and depth.
 3. Collect every asset reference from HTML: `link`, `script`, `img`, `srcset`,
    `source`, `video`, `object`, `embed`, inline `style`, `<style>` blocks, and

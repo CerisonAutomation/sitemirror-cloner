@@ -3,7 +3,7 @@ import path from 'node:path';
 import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
-import { Agent } from 'undici';
+import { Agent, fetch } from 'undici';
 
 export const UA = 'SiteMirrorMCP/0.1 (+keyless static mirror)';
 
@@ -149,7 +149,7 @@ export async function readBoundedBody(response, maxBytes, budget) {
   } finally { reader.releaseLock(); }
 }
 
-export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {}, allowedLocalOrigin = process.env.SITEMIRROR_FIXTURE_ORIGIN || '', budget } = {}) {
+export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {}, allowedLocalOrigin = process.env.SITEMIRROR_FIXTURE_ORIGIN || '', budget, checkTarget } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     return { ok: false, url, status: 0, error: 'Invalid fetch limits' };
   }
@@ -170,6 +170,7 @@ export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 10
     for (let redirects = 0; redirects <= 5; redirects++) {
       budget?.consume();
       const target = validateFetchUrl(current, allowedLocalOrigin);
+      checkTarget?.(target);
       const res = await fetch(target, {
         redirect: 'manual', dispatcher: agent, signal: controller.signal,
         headers: requestHeaders

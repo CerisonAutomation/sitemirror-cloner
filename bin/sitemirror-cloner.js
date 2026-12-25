@@ -5,7 +5,7 @@
 //     --max-pages N     pages to capture (default 20)
 //     --max-depth N     crawl depth (default 2)
 //     --max-assets N    asset cap (default 800)
-//     --puck            also emit a Puck-compatible config + page data
+//     --puck            reserved; disabled pending integration verification
 //     --verify          run content + visual verification after generation
 //   sitemirror-cloner verify <appDir>   verify an existing generated app
 
@@ -34,6 +34,7 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const command = args._[0];
+  if (args.puck) throw new Error("The --puck exporter is disabled until its dependency and generated-app integration are verified.");
 
   if (command === 'verify') {
     const appDir = path.resolve(args._[1] || '.');
@@ -54,7 +55,7 @@ async function main() {
 
   const url = command;
   if (!url || !/^https?:\/\//i.test(url)) {
-    console.error('Usage: sitemirror-cloner <url> [outDir] [--max-pages N] [--max-depth N] [--puck] [--verify]');
+    console.error('Usage: sitemirror-cloner <url> [outDir] [--max-pages N] [--max-depth N] [--verify]');
     process.exit(1);
   }
   const outDir = args._[1] || path.join(process.cwd(), 'cloned-site');
@@ -68,14 +69,8 @@ async function main() {
   console.log(`      pages ${capture.totals.okPages}/${capture.totals.pages}, assets ${capture.totals.assets}, ${capture.durationMs}ms`);
 
   console.log('[2/4] generating Next.js app ...');
-  const { plan, report } = await generateApp(capture, { outDir, puck: Boolean(args.puck) });
+  const { plan, report } = await generateApp(capture, { outDir });
   console.log(`      components ${report.totals.components}, sections ${report.totals.sections}, app at ${outDir}`);
-
-  if (args.puck) {
-    const { emitPuck } = await import('../src/puck.js');
-    await emitPuck(plan, { outDir });
-    console.log('      puck config + page data written to puck/');
-  }
 
   console.log('[3/4] installing + building the generated app ...');
   const run = (cmd, cmdArgs, opts = {}) => new Promise((resolve, reject) => {

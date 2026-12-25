@@ -39,6 +39,7 @@
   ],
   "dependencies": {
     "ipaddr.js": "2.3.0",
-    "undici": "7.28.0"
+    "undici": "7.30.5",
+    "robots-parser": "3.0.1"
   }
 }

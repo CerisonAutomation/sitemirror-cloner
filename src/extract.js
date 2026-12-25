@@ -8,8 +8,41 @@
 //   - runs of >=3 identical siblings collapse into <!--sitemirror-group:N-->
 //     markers, with one item skeleton and per-item slot values
 
+// Keep these helpers self-contained; pageExtractSource serializes them into
+// Chromium. Limits apply before cloning the DOM or transferring it to Node.
+export function assertDomBudget(root, { maxNodes = 20000, maxChars = 1_000_000, maxDepth = 100 } = {}) {
+  const stack = [[root, 0]];
+  let nodes = 0;
+  let chars = 0;
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    if (++nodes > maxNodes || depth > maxDepth) throw new Error('Rendered DOM exceeds node/depth budget');
+    chars += node.nodeValue?.length || 0;
+    for (const attr of node.attributes || []) chars += attr.name.length + attr.value.length;
+    if (chars > maxChars) throw new Error('Rendered DOM exceeds character budget');
+    if (stack.length + nodes + node.childNodes.length > maxNodes) throw new Error('Rendered DOM exceeds node budget');
+    for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push([node.childNodes[i], depth + 1]);
+  }
+}
+export function blockedTag(node) {
+  return ['script', 'style', 'link', 'noscript', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'meta', 'base', 'form', 'foreignobject', 'animate', 'animatemotion', 'animatetransform', 'set'].includes(String(node.tagName || '').toLowerCase());
+}
+export function sanitizeElement(el) {
+  if (blockedTag(el)) return false;
+  for (const attr of [...el.attributes]) {
+    const name = attr.name.toLowerCase();
+    const value = attr.value.replace(/[\x00-\x20]/g, '').toLowerCase();
+    const unsafeUrl = /^(javascript|vbscript|file|blob):/.test(value) || /^data:(text|application)\//.test(value);
+    if (name.startsWith('on') || ['integrity', 'crossorigin', 'loading', 'fetchpriority', 'srcdoc', 'action', 'formaction', 'ping', 'autofocus'].includes(name) ||
+        (['href', 'xlink:href', 'src', 'srcset', 'poster', 'data'].includes(name) && unsafeUrl)) el.removeAttribute(attr.name);
+  }
+  for (const child of [...el.children]) {
+    if (!sanitizeElement(child)) child.remove();
+  }
+  return true;
+}
+
 const PAGE_SCRIPT = function extractPage() {
-  const REMOVE_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'NOSCRIPT', 'TEMPLATE']);
   const ASSET_SRC_ATTRS = { img: ['src', 'srcset'], source: ['src', 'srcset'], video: ['src', 'poster'], audio: ['src'], track: ['src'] };
   const counters = { text: 0, heading: 0, asset: 0, link: 0 };
   let groupCounter = 0;
@@ -23,15 +56,6 @@ const PAGE_SCRIPT = function extractPage() {
     return [el.tagName.toLowerCase(), ...cleanClasses(el.getAttribute('class') || '')].join('.');
   }
 
-  function cleanAttrs(el) {
-    for (const attr of [...el.attributes]) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || ['integrity', 'crossorigin', 'loading', 'fetchpriority'].includes(name)) {
-        el.removeAttribute(attr.name);
-      }
-    }
-  }
-
   function resetCounters() {
     const saved = { ...counters };
     for (const k of Object.keys(counters)) counters[k] = 0;
@@ -42,7 +66,6 @@ const PAGE_SCRIPT = function extractPage() {
   // reads values with the same traversal order without touching the DOM.
   function walk(el, into, opts) {
     const { prefix, collectOnly, heading } = opts;
-    cleanAttrs(el);
     const tag = el.tagName.toLowerCase();
     const isHeading = heading || /^h[1-6]$/.test(tag);
 
@@ -84,7 +107,7 @@ const PAGE_SCRIPT = function extractPage() {
           node.nodeValue = `${lead}{{t:${prefix}${name}}}${trail}`;
         }
       } else if (node.nodeType === 1) {
-        if (REMOVE_TAGS.has(node.tagName)) { if (!collectOnly) node.remove(); continue; }
+        if (blockedTag(node)) { if (!collectOnly) node.remove(); continue; }
         walk(node, into, { ...opts, heading: isHeading });
       } else if (node.nodeType === 8 && !collectOnly) {
         if (!/^sitemirror-group:/.test(node.nodeValue || '')) node.remove();
@@ -133,6 +156,7 @@ const PAGE_SCRIPT = function extractPage() {
 
   const body = document.body;
   if (!body) return null;
+  assertDomBudget(document.documentElement);
 
   const title = document.title || '';
   const description = document.querySelector('meta[name="description" i]')?.getAttribute('content') || '';
@@ -177,12 +201,14 @@ const PAGE_SCRIPT = function extractPage() {
     // keep header/footer elements intact (their tag is the semantic anchor);
     // descend through single-child wrappers only for content sections
     if (role === 'section') {
-      while (target.children.length === 1 && target.tagName !== 'MAIN') target = target.children[0];
+      while (target.children.length === 1 && target.tagName !== 'MAIN' && !blockedTag(target) && !blockedTag(target.children[0])) target = target.children[0];
     }
 
     groupCounter = 0;
     const slots = [];
+    if (blockedTag(target)) continue;
     const clone = target.cloneNode(true);
+    if (!sanitizeElement(clone)) continue;
     walk(clone, slots, { prefix: '', collectOnly: false });
 
     blocks.push({
@@ -195,11 +221,14 @@ const PAGE_SCRIPT = function extractPage() {
     });
   }
 
-  return { title, description, lang, text, styleTexts, assetHintUrls, linkUrls, blocks };
+  if (!blocks.length) throw new Error('No safe content blocks were extracted');
+  const data = { title, description, lang, text, styleTexts, assetHintUrls, linkUrls, blocks };
+  if (JSON.stringify(data).length > 500000) throw new Error('Rendered DOM output exceeds character budget');
+  return data;
 };
 
 export function pageExtractSource() {
-  return '(' + PAGE_SCRIPT.toString() + ')()';
+  return `(() => { ${assertDomBudget.toString()} ${blockedTag.toString()} ${sanitizeElement.toString()} return (${PAGE_SCRIPT.toString()})(); })()`;
 }
 
 export const PAGE_EXTRACT_FN = PAGE_SCRIPT;

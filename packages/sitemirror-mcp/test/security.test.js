@@ -151,3 +151,64 @@ test('shared response budget stops asset downloads during reading and prevents a
     await new Promise(resolve=>server.close(resolve));
   }
 }));
+
+test('bounded MCP framing discards oversized lines, preserves split UTF-8 and recovers', async () => {
+  const { boundedLineReader } = await import('../src/server.js');
+  const lines=[];let oversize=0;
+  const read=boundedLineReader(line=>lines.push(line),()=>oversize++,8);
+  read(Buffer.from('123456'));read(Buffer.from('789xxxx'));read(Buffer.from('ignored\n'));
+  const utf8=Buffer.from('é\n');read(utf8.subarray(0,1));read(utf8.subarray(1));
+  assert.equal(oversize,1);assert.deepEqual(lines,['é']);
+});
+
+test('robots longest allow rule works and redirects to disallowed paths are never followed', async () => withTemp(async dir => {
+  const seen=[];
+  const server=http.createServer((req,res)=>{
+    seen.push(req.url);
+    if(req.url==='/robots.txt') return res.end('User-agent: *\nDisallow: /private/*\nAllow: /private/public$\n');
+    if(req.url==='/') return res.writeHead(200,{'Content-Type':'text/html'}).end('<a href="/private/public">allow</a><a href="/private/secret">deny</a><a href="/jump">jump</a>');
+    if(req.url==='/jump') return res.writeHead(302,{Location:'/private/secret'}).end();
+    return res.writeHead(200,{'Content-Type':'text/html'}).end('<p>ok</p>');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const old=process.env.SITEMIRROR_FIXTURE_ORIGIN;
+  process.env.SITEMIRROR_FIXTURE_ORIGIN=`http://127.0.0.1:${server.address().port}`;
+  try {
+    const report=await mirror({ url:process.env.SITEMIRROR_FIXTURE_ORIGIN,outDir:path.join(dir,'site') });
+    assert.ok(seen.includes('/private/public'));
+    assert.ok(!seen.includes('/private/secret'));
+    assert.ok(report.failures.some(f=>f.url.endsWith('/jump')));
+  } finally {if(old===undefined)delete process.env.SITEMIRROR_FIXTURE_ORIGIN;else process.env.SITEMIRROR_FIXTURE_ORIGIN=old;await new Promise(resolve=>server.close(resolve));}
+}));
+
+test('actual MCP stdio rejects a concurrent tool call and invalid schema without blocking ping', async () => {
+  const {spawn}=await import('node:child_process');
+  const {createInterface}=await import('node:readline');
+  const server=http.createServer((req,res)=>setTimeout(()=>res.end('<html>synthetic</html>'),300));
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const child=spawn(process.execPath,[new URL('../bin/sitemirror-mcp.js',import.meta.url).pathname],{env:{...process.env,SITEMIRROR_FIXTURE_ORIGIN:origin},stdio:['pipe','pipe','ignore']});
+  const replies=new Map();const callbacks=new Map();
+  const lines=createInterface({input:child.stdout});
+  lines.on('line',line=>{const message=JSON.parse(line);replies.set(message.id,message);callbacks.get(message.id)?.(message)});
+  let id=0;
+  const call=(method,params)=>{
+    const key=++id;
+    const promise=new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error('MCP test response timeout')),15000);
+      callbacks.set(key,value=>{clearTimeout(timer);callbacks.delete(key);resolve(value)});
+    });
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:key,method,params})+'\n');
+    return promise;
+  };
+  try {
+    const slow=call('tools/call',{name:'design_tokens',arguments:{url:origin}});
+    const busy=call('tools/call',{name:'list_clones',arguments:{}});
+    const invalid=call('tools/call',{name:'list_clones',arguments:{toString:'invalid'}});
+    const ping=call('ping',{});
+    assert.equal((await busy).error.code,-32000);
+    assert.equal((await invalid).error.code,-32602);
+    assert.deepEqual((await ping).result,{});
+    assert.equal((await slow).result.isError,false);
+  } finally {child.kill();lines.close();await new Promise(resolve=>server.close(resolve));}
+});

@@ -29,3 +29,11 @@ test('rendered network access is disabled unless an operator explicitly opts in'
   try { await assert.rejects(captureSite({ url: 'https://example.test/' }), /requires SITEMIRROR_TRUSTED_BROWSER/); }
   finally { if (previous !== undefined) process.env.SITEMIRROR_TRUSTED_BROWSER = previous; }
 });
+
+test('--puck rejects before any capture or output',async()=>{
+  const {spawnSync}=await import('node:child_process');
+  const result=spawnSync(process.execPath,['bin/sitemirror-cloner.js','https://example.invalid','--puck'],{encoding:'utf8'});
+  assert.equal(result.status,1);
+  assert.match(result.stderr,/exporter is disabled/);
+  assert.doesNotMatch(result.stdout,/capturing/);
+});

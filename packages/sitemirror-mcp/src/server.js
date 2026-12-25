@@ -1,4 +1,3 @@
-import { createInterface } from 'node:readline';
 import { mirror } from './crawl.js';
 import { designTokens } from './tokens.js';
 import { listClones, resolveClone, deleteClone } from './clones.js';
@@ -128,8 +127,26 @@ function replyError(id, code, message) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }) + '\n');
 }
 
+let toolInFlight = false;
+function validateArgs(tool, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object');
+  const schema = tool.inputSchema;
+  for (const key of schema.required || []) if (!(key in args)) throw new Error(`Missing argument: ${key}`);
+  for (const [key, value] of Object.entries(args)) {
+    const field = schema.properties[key];
+    if (!Object.hasOwn(schema.properties, key)) throw new Error(`Unknown argument: ${key}`);
+    if (field.type === 'integer' && (!Number.isSafeInteger(value) || value < field.minimum || value > field.maximum)) throw new Error(`Invalid integer: ${key}`);
+    if (field.type === 'boolean' && typeof value !== 'boolean') throw new Error(`Invalid boolean: ${key}`);
+    if (field.type === 'string' && (typeof value !== 'string' || value.length > 8192)) throw new Error(`Invalid string: ${key}`);
+  }
+}
+
 async function handle(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+    return replyError(message?.id ?? null, -32600, 'invalid request');
+  }
   const { id, method, params } = message;
+  if (id === undefined || id === null) return;
   if (method === 'initialize') {
     const asked = params?.protocolVersion;
     return reply(id, {
@@ -145,37 +162,55 @@ async function handle(message) {
   if (method === 'prompts/list') return reply(id, { prompts: [] });
   if (method === 'tools/call') {
     const name = params?.name;
-    const args = params?.arguments || {};
-    if (!TOOLS.some((tool) => tool.name === name)) return replyError(id, -32602, `unknown tool: ${name}`);
+    const args = params?.arguments ?? {};
+    const tool = TOOLS.find(t => t.name === name);
+    if (!tool) return replyError(id, -32602, 'unknown tool');
+    try { validateArgs(tool, args); } catch (error) { return replyError(id, -32602, error.message); }
+    if (toolInFlight) return replyError(id, -32000, 'busy: retry after current tool call');
+    toolInFlight = true;
     try {
       const result = await callTool(name, args);
       return reply(id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: false });
     } catch (error) {
       return reply(id, { content: [{ type: 'text', text: `${error.code || 'ERROR'}: ${error.message}` }], isError: true });
-    }
+    } finally { toolInFlight = false; }
   }
   if (id === undefined || id === null) return undefined;
   return replyError(id, -32601, `method not found: ${method}`);
 }
 
+// Do not use readline for unconstrained incoming JSON: it buffers the entire
+// line before enforcing any limit. Accumulate at most 128 KiB until newline.
+export function boundedLineReader(onLine, onOversize, maxBytes = 128 * 1024) {
+  const buffer = Buffer.alloc(maxBytes);
+  let size = 0;
+  let discarding = false;
+  return (chunk) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const end = chunk.indexOf(10, offset);
+      const part = chunk.subarray(offset, end < 0 ? chunk.length : end);
+      if (!discarding && size + part.length > maxBytes) {
+        discarding = true; size = 0; onOversize();
+      }
+      if (!discarding && part.length) { part.copy(buffer, size); size += part.length; }
+      if (end < 0) break;
+      if (!discarding && size) onLine(buffer.toString('utf8', 0, size));
+      size = 0; discarding = false; offset = end + 1;
+    }
+  };
+}
 export function startServer() {
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', async (line) => {
+  const receive = boundedLineReader(async line => {
     const text = line.trim();
     if (!text) return;
     let message;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      replyError(null, -32700, 'parse error');
-      return;
-    }
-    try {
-      await handle(message);
-    } catch (error) {
-      if (message?.id !== undefined) replyError(message.id, -32603, String(error.message || error));
-    }
-  });
-  rl.on('close', () => process.exit(0));
+    try { message = JSON.parse(text); }
+    catch { replyError(null, -32700, 'parse error'); return; }
+    try { await handle(message); }
+    catch (error) { if (message?.id !== undefined) replyError(message.id, -32603, String(error.message || error)); }
+  }, () => replyError(null, -32600, 'request exceeds 128 KiB'));
+  process.stdin.on('data', receive);
+  process.stdin.on('end', () => process.exit(0));
   process.stderr.write(`[sitemirror] MCP server ${VERSION} ready on stdio\n`);
 }

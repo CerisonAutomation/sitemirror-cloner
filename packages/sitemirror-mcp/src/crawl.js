@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import robotsParser from 'robots-parser';
 import { assetPath, createResponseBudget, fetchResource, isHttp, mapLimit, normalizeUrl, pagePath, safeName, sha1, stamp, validateFetchUrl } from './util.js';
 import { extractRefs, rewriteHtml, rewriteCss } from './rewrite.js';
 
@@ -7,24 +8,14 @@ function isCss(url, contentType) {
   return String(contentType || '').includes('text/css') || /\.css($|\?)/i.test(url);
 }
 
-function parseRobots(text) {
-  const rules = [];
-  let applies = false;
-  for (const line of text.split(/\r?\n/)) {
-    const clean = line.replace(/#.*$/, '').trim();
-    if (!clean) continue;
-    const [rawKey, ...rest] = clean.split(':');
-    const key = rawKey.trim().toLowerCase();
-    const value = rest.join(':').trim();
-    if (key === 'user-agent') applies = value === '*' || value.toLowerCase().includes('sitemirror');
-    else if (applies && key === 'disallow') rules.push(value);
-  }
-  return rules;
-}
-
-async function robotsText(origin, budget) {
-  const res = await fetchResource(new URL('/robots.txt', origin).toString(), { timeoutMs: 8000, maxBytes: 200000, budget });
-  return res.ok ? res.body.toString('utf8') : '';
+async function robotsPolicy(origin, budget) {
+  const url = new URL('/robots.txt', origin).toString();
+  const res = await fetchResource(url, { timeoutMs: 8000, maxBytes: 200000, budget });
+  // Missing file is allowed; authentication, throttling or network failure is
+  // not permission to crawl.
+  if (!res.ok && [404, 410].includes(res.status)) return robotsParser(url, '');
+  if (!res.ok) throw Object.assign(new Error('Could not verify robots.txt; crawl refused'), {code:'ROBOTS_UNAVAILABLE'});
+  return robotsParser(url, res.body.toString('utf8'));
 }
 
 function uniquePagePath(url, used) {
@@ -109,7 +100,7 @@ export async function mirror(options = {}) {
   // Never allow callers to raise the hard 128 MiB cap.
   const maxTotalBytes = Math.min(128 * 1024 * 1024, options.maxTotalBytes ?? 128 * 1024 * 1024);
   const budget = createResponseBudget(maxTotalBytes);
-  const robotsRules = respectRobots ? parseRobots(await robotsText(origin, budget)) : [];
+  const robots = respectRobots ? await robotsPolicy(origin, budget) : null;
   budget.consume();
 
   const firstUrl = keepQuery ? target.toString() : stripQuery(target);
@@ -122,11 +113,13 @@ export async function mirror(options = {}) {
       if (seen.has(item.url)) return null;
       seen.add(item.url);
       if (respectRobots) {
-        const pathname = new URL(item.url).pathname;
-        const rule = robotsRules.find((r) => r && pathname.startsWith(r));
-        if (rule) { robotsBlocked.push({ url: item.url, rule }); return null; }
+        if (robots.isAllowed(item.url, 'SiteMirrorMCP') === false) {
+          robotsBlocked.push({ url: item.url, rule: 'robots.txt' }); return null;
+        }
       }
-      return { item, res: await fetchResource(item.url, { timeoutMs, maxBytes, budget }) };
+      return { item, res: await fetchResource(item.url, { timeoutMs, maxBytes, budget, checkTarget: target => {
+        if (target.origin !== origin || (robots && robots.isAllowed(target.toString(), 'SiteMirrorMCP') === false)) throw new Error('Page redirect violates origin or robots policy');
+      } }) };
     });
 
     budget.consume();

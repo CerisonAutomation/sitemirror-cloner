@@ -36,3 +36,9 @@ test('invalid verification input fails before Chromium launch', async () => {
   await assert.rejects(verifySite({ routes: ['/'], widths: [] }), /viewport widths/);
   await assert.rejects(verifySite({ routes: ['/'], visualThreshold: NaN }), /between 0 and 1/);
 });
+
+test('screenshot allocation rejects oversized PNG dimensions before decoding', async () => {
+  const { assertScreenshotSize } = await import('../src/verify.js');
+  assert.doesNotThrow(()=>assertScreenshotSize(1440,8000));
+  for (const [w,h] of [[1440,12001],[4097,100],[3840,10000],[0,1],[1,Infinity]]) assert.throws(()=>assertScreenshotSize(w,h),/Screenshot exceeds/);
+});

@@ -6,7 +6,7 @@ import './pwinit.js';
 import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
-import { fetchResource } from 'sitemirror-mcp/util';
+import { createResponseBudget, fetchResource } from 'sitemirror-mcp/util';
 import { ensurePw } from './pwpath.js';
 
 export function normalizeText(t) {
@@ -48,20 +48,46 @@ export function textSimilarity(a, b) {
   return total ? (2 * inter) / total : 1;
 }
 
-async function screenshot(page, url, width) {
-  const context = await page.context().browser().newContext({ viewport: { width, height: width < 800 ? 844 : 900 } });
-  const p = await context.newPage();
-  try {
-    const response = await p.goto(url, { waitUntil: 'networkidle', timeout: 30000 });
-    if (!response?.ok()) throw new Error(`Screenshot navigation failed: HTTP ${response?.status() ?? 'no response'}`);
-    await p.waitForTimeout(500);
-    const png = await p.screenshot({ fullPage: true, animations: 'disabled' });
-    await context.close();
-    return PNG.sync.read(Buffer.from(png));
-  } catch (e) {
-    await context.close().catch(() => {});
-    throw e;
+export function assertScreenshotSize(width, height) {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 ||
+      width > 4096 || height > 12000 || width * height > 16_000_000) {
+    throw new Error('Screenshot exceeds 4096px width, 12000px height or 16 megapixel budget');
   }
+}
+
+async function screenshot(page, url, width, timeoutMs) {
+  const context = await page.context().browser().newContext({ viewport: { width, height: width < 800 ? 844 : 900 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+  let timer;
+  try {
+    let count = 0;
+    let exceeded = false;
+    await context.route('**/*', async route => {
+      if (++count > 512) { exceeded = true; await route.abort(); return; }
+      if (!['GET', 'HEAD'].includes(route.request().method())) { await route.abort(); return; }
+      await route.continue();
+    });
+    const p = await context.newPage();
+    const run = async () => {
+      const response = await p.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      if (!response?.ok()) throw new Error(`Screenshot navigation failed: HTTP ${response?.status() ?? 'no response'}`);
+      await p.waitForLoadState('networkidle', { timeout: Math.min(2000, timeoutMs) }).catch(() => {});
+      if (exceeded) throw new Error('Screenshot request count exceeds page limit');
+      const size = await p.evaluate(() => ({
+        width: Math.max(document.documentElement.scrollWidth, window.innerWidth),
+        height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0, window.innerHeight)
+      }));
+      assertScreenshotSize(size.width, size.height);
+      const png = await p.screenshot({ fullPage: true, animations: 'disabled', timeout: timeoutMs });
+      if (exceeded) throw new Error('Screenshot request count exceeds page limit');
+      // Validate the PNG IHDR before the decoder allocates its pixel buffer.
+      if (png.length < 24) throw new Error('Invalid screenshot PNG');
+      assertScreenshotSize(png.readUInt32BE(16), png.readUInt32BE(20));
+      return PNG.sync.read(png);
+    };
+    return await Promise.race([run(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Screenshot time budget exceeded')), timeoutMs);
+    })]);
+  } finally { clearTimeout(timer); await context.close(); }
 }
 
 // Only compare common pixels, but charge all unmatched area as mismatch.
@@ -86,9 +112,9 @@ export function diffRatio(pngA, pngB) {
 
 /** Compare the live site against a running clone: text + screenshots. */
 export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths = [1440, 390], textThreshold = 0.8, visualThreshold = 0.35 }) {
-  if (!Array.isArray(routes) || routes.length === 0) throw new Error('Verification requires at least one route');
-  if (!Array.isArray(widths) || widths.length === 0 || widths.some((width) => !Number.isInteger(width) || width < 1)) {
-    throw new Error('Verification requires positive integer viewport widths');
+  if (!Array.isArray(routes) || routes.length === 0 || routes.length > 200) throw new Error('Verification requires at least one route');
+  if (!Array.isArray(widths) || widths.length === 0 || widths.length > 4 || widths.some((width) => !Number.isInteger(width) || width < 1 || width > 3840)) {
+    throw new Error('Verification requires positive integer viewport widths at most 3840px (max four)');
   }
   for (const [label, threshold] of Object.entries({ textThreshold, visualThreshold })) {
     if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
@@ -97,19 +123,28 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
   }
   if (process.env.SITEMIRROR_TRUSTED_BROWSER !== '1') throw new Error('Rendered verification requires SITEMIRROR_TRUSTED_BROWSER=1 in an isolated trusted browser environment');
   ensurePw();
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.SITEMIRROR_CHROMIUM_PATH || undefined });
+  const deadline = Date.now() + 5 * 60_000;
+  const remaining = () => {
+    const ms = Math.min(30000, deadline - Date.now());
+    if (ms <= 0) throw new Error('Rendered verification time budget exceeded');
+    return ms;
+  };
+  const textBudget = createResponseBudget(32 * 1024 * 1024);
+  const browser = await chromium.launch({ headless: true, timeout: remaining(), executablePath: process.env.SITEMIRROR_CHROMIUM_PATH || undefined });
   const results = [];
   try {
     const page = await browser.newPage();
     for (const route of routes) {
+      remaining();
       const liveUrl = new URL(route, liveBaseUrl).toString();
       const localUrl = baseUrl.replace(/\/+$/, '') + route;
       const entry = { route, liveUrl, localUrl, checks: {} };
       // text fidelity
       const [liveRes, localRes] = await Promise.all([
-        fetchResource(liveUrl, { timeoutMs: 20000 }),
-        fetchResource(localUrl, { timeoutMs: 15000, allowedLocalOrigin: new URL(baseUrl).origin })
+        fetchResource(liveUrl, { timeoutMs: remaining(), maxBytes: 2 * 1024 * 1024, budget: textBudget }),
+        fetchResource(localUrl, { timeoutMs: remaining(), maxBytes: 2 * 1024 * 1024, budget: textBudget, allowedLocalOrigin: new URL(baseUrl).origin })
       ]);
+      textBudget.consume();
       if (liveRes.ok && localRes.ok) {
         const score = textSimilarity(stripHtml(liveRes.body.toString('utf8')), stripHtml(localRes.body.toString('utf8')));
         entry.checks.text = { score, pass: score >= textThreshold };
@@ -120,8 +155,8 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
       entry.checks.visual = [];
       for (const width of widths) {
         try {
-          const a = await screenshot(page, liveUrl, width);
-          const b = await screenshot(page, localUrl, width);
+          const a = await screenshot(page, liveUrl, width, remaining());
+          const b = await screenshot(page, localUrl, width, remaining());
           const ratio = diffRatio(a, b);
           entry.checks.visual.push({ width, ratio, pass: ratio <= visualThreshold });
         } catch (e) {

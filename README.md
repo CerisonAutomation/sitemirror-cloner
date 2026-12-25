@@ -9,11 +9,11 @@ This is our own tool. It was written from scratch; it does not contain code from
 `sitemirror-cloner <url>` runs four steps:
 
 1. **Enumerate routes** - sitemap.xml (including sitemap indexes) plus a same-origin link crawl of rendered pages.
-2. **Capture rendered pages** - headless Chromium (Playwright), so JavaScript-driven sites come through. Every asset response (CSS, JS, images, fonts, media) is captured.
+2. **Capture rendered pages** - headless Chromium (Playwright), so JavaScript-driven sites come through. Records bounded static asset URLs (CSS, images, fonts and media), then re-fetches them through the public-only streaming downloader; browser response bodies, XHR, cookies and scripts are not copied.
 3. **Generate a Next.js app** - one route folder per page (including paths like `/service/bank-accountopening/`), a shared layout with the site's header and footer, `app/globals.css` with all site CSS rewritten to local paths, downloaded assets in `public/assets/`, and page content as typed data in `data/pages/*.json`. Page content renders through **reusable section components**: the capturer detects repeated sections and repeated child patterns (card grids, list items) and generates one component per section type with props for anything that varies between pages. Local fonts come from the rewritten `@font-face` rules.
 4. **Verify** - a content-fidelity check (normalized text similarity of live page vs clone) and a visual diff (full-page screenshots of live vs clone at 1440px and 390px, compared with pixelmatch), with a per-page pass/fail summary written to `verify-report.json`.
 
-Optional: `--puck` also emits a Puck-compatible config (`puck/config.tsx`) and page data (`puck/page-data.json`) for [@puckeditor/core](https://puckeditor.com), following the official docs.
+The experimental Puck exporter is disabled until its generated application dependency integration is verified.
 
 ## Install and use
 
@@ -32,7 +32,7 @@ Options:
 | `--max-pages N` | pages to capture | 20 |
 | `--max-depth N` | crawl depth | 2 |
 | `--max-assets N` | asset cap | 800 |
-| `--puck` | emit Puck config + page data | off |
+| `--puck` | disabled; fails before capture | off |
 | `--verify` | built into the main run | on |
 
 The generated app is a normal Next.js project:
@@ -73,10 +73,10 @@ This is a developer CLI for authorized sites. Do not expose it directly as an un
 
 ## Limits
 
-- Interactive behaviour (client-side JS, forms, search) is captured as static markup, not reimplemented. Buttons and scripts are stripped.
+- Interactive behaviour (client-side JS, forms, search) is captured as static markup, not reimplemented. Scripts, forms, frames, objects and other listed active elements are removed from captured components; event handlers and unsafe URL schemes are stripped. Buttons may remain as inert markup. Generated output is not a comprehensive sanitization or browser isolation boundary.
 - Pages that differ structurally get their own component; heavy reuse needs sites with genuinely repeated sections.
 - Fidelity scores are a guide, not a guarantee; check `verify-report.json` and the screenshots.
-- Client-side-rendered SPAs are captured after network idle; content behind auth or lazy-loaded below the fold may be missed.
+- Client-side-rendered SPAs are captured after DOM readiness and a bounded network-idle wait; content behind auth or lazy-loaded below the fold may be missed.
 
 ## Licence and courtesy note
 
@@ -96,3 +96,7 @@ MIT - see `LICENSE` (Copyright (c) 2026 CerisonAutomation) and `packages/sitemir
 **Local evidence (2026-12-25):** Node 24.24.0, npm 11.21.3, Next.js 16.5.3, available Chromium headless shell build 1194 selected explicitly. 2/2 captures and 2/2 verifications passed. Root text 1.000 and visual match 0.996 (1440px), 0.986 (390px); about text 1.000 and visual match 0.997, 0.988. The optimized Next production build and TypeScript check passed. A matching browser-version hosted CI run remains unverified. These fixture results are not a guarantee of fidelity for every external site or a network-isolation certification.
 
 **Follow-up independent peer-review regression gate:** Static crawl response budget is now shared and debited during streaming and asset batches stop when the aggregate budget is exceeded. Next verification now waits for readiness from the spawned Next process rather than accepting an unrelated listener on a guessed port. Root tests 29/29, MCP package tests 13/13, and MCP stdio selftest 25/25 passed on Node 24.24.0. The rendered E2E re-run on this change was blocked at capture because the available system Chromium wrapper pointed to a missing executable; the previous browser fixture result above is not a fresh run of this change.
+
+**Third hardening pass:** Rendered capture no longer calls Chromium response.body(); browser request admission is bounded (512/page, only GET/HEAD) and asset hints are capped. The independent static downloader has a 128MiB shared streaming budget; DOM extraction has node, depth and character caps prior to cloning, a 2MiB per-page/16MiB cumulative transfer limit, a per-page deadline and a default five-minute capture-run deadline. Browser verification also caps screenshots (4096px width, 12000px height, 16 megapixels checked before PNG decoding), text fetches (2 MiB each, 32 MiB total) and run time (five minutes). This bounds Node-side retained bodies and extracted data, **not** Chromium's own process heap, page scripts, WebSockets, or network egress. Isolate that browser under resource limits and a deny-by-default egress policy. Authentication-dependent assets and deferred resources may be missing; generated output still needs content, interaction and external-link review.
+
+**Third-pass verification (Node 24.24.0):** clean lockfile install, 36/36 root tests, 16/16 MCP tests, 25/25 MCP stdio checks passed. Production registry audit reported two high-severity package entries (unused PostCSS and old Undici) before cleanup and zero after removing unused/duplicate root dependencies and upgrading the explicitly imported Undici client. The generated Next template's separate production lockfile audit also reported zero entries. Synthetic rendering on Chromium 141 headless shell captured 2/2 routes and generated 3 components before dependency cleanup; generated-app installation remained pending at that checkpoint. The exact Playwright 1.66.1 browser download returned HTTP 403. No fresh full browser-fidelity score is asserted for this change.

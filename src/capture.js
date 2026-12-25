@@ -1,22 +1,20 @@
 // Rendered-site capture for sitemirror-cloner (MIT, CerisonAutomation).
-// Uses Playwright Chromium to visit routes, collect every asset response,
+// Uses Playwright Chromium to visit routes, collect bounded asset URLs,
 // and extract section skeletons with the in-page script in extract.js.
 
 import './pwinit.js';
 import { chromium } from 'playwright';
-import { assetPath, fetchResource, isHttp, normalizeUrl, mapLimit, CHROME_UA, validateFetchUrl } from 'sitemirror-mcp/util';
+import { assetPath, createResponseBudget, fetchResource, isHttp, normalizeUrl, mapLimit, CHROME_UA, validateFetchUrl } from 'sitemirror-mcp/util';
 import { normalizeRouteUrl, mergeRoutes, parseSitemap, isSitemapIndex, looksLikeSitemap, routePath } from './routes.js';
 import { pageExtractSource } from './extract.js';
 import { ensurePw } from './pwpath.js';
 
-/** A media/css url that came back as an HTML error page is not an asset. */
-function looksLikeErrorPage(got, url) {
-  const type = String(got.contentType || '').toLowerCase();
-  if (!type.includes('text/html')) return false;
-  return !/\.php($|\?)|\/$/i.test(new URL(url).pathname);
+/** HTML error pages and arbitrary documents are not static assets. */
+function looksLikeErrorPage(got) {
+  return String(got.contentType || '').toLowerCase().includes('text/html');
 }
 
-async function fetchSitemaps(origin, { timeoutMs }) {
+async function fetchSitemaps(origin, { remaining, budget }) {
   const out = [];
   const queue = [new URL('/sitemap.xml', origin).toString()];
   const seen = new Set();
@@ -24,7 +22,8 @@ async function fetchSitemaps(origin, { timeoutMs }) {
     const sitemapUrl = queue.shift();
     if (seen.has(sitemapUrl)) continue;
     seen.add(sitemapUrl);
-    const res = await fetchResource(sitemapUrl, { timeoutMs, maxBytes: 4 * 1024 * 1024 });
+    const res = await fetchResource(sitemapUrl, { timeoutMs: remaining(), maxBytes: 4 * 1024 * 1024, budget });
+    budget.consume();
     if (!res.ok) continue;
     const xml = res.body.toString('utf8');
     if (isSitemapIndex(xml)) {
@@ -36,68 +35,67 @@ async function fetchSitemaps(origin, { timeoutMs }) {
       }
       continue;
     }
-    for (const loc of parseSitemap(xml)) out.push(normalizeUrl(loc, sitemapUrl) || loc);
+    for (const loc of parseSitemap(xml)) { if (out.length >= 2000) break; out.push(normalizeUrl(loc, sitemapUrl) || loc); }
   }
   return out;
 }
 
-/** One rendered page capture. */
-export async function capturePage(browser, pageUrl, { routeMapHint, timeoutMs = 25000, onAsset } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
-  try {
-  const page = await context.newPage();
-  const assets = new Map(); // url -> {contentType, body}
-  page.on('response', async (res) => {
-    const url = res.url();
-    if (res.request().resourceType() === 'document') return;
-    if (!isHttp(url) || url.startsWith('data:') || url.startsWith('blob:')) return;
-    if (assets.has(url)) return;
-    const type = res.headers()['content-type'] || '';
-    if (type.includes('text/html')) {
-      // some servers answer media/css requests with an HTML error page;
-      // remember it as failed so the retry pass can fetch it properly
-      assets.set(url, { contentType: type, body: null, failed: true });
-      onAsset?.(url, type, null);
-      return;
-    }
-    try {
-      const body = await res.body();
-      assets.set(url, { contentType: type, body: Buffer.from(body) });
-      onAsset?.(url, type, Buffer.from(body));
-    } catch {
-      assets.set(url, { contentType: type, body: null, failed: true });
-      onAsset?.(url, type, null);
-    }
-  });
+const ASSET_TYPES = new Set(['stylesheet', 'image', 'font', 'media']);
+export function recordAssetHint(hints, url, resourceType, maxAssets = 800) {
+  if (!ASSET_TYPES.has(resourceType) || typeof url !== 'string' || url.length > 4096 ||
+      !isHttp(url) || hints.size >= maxAssets) return;
+  hints.add(url);
+}
 
-  let status = 0;
-  let error = null;
+function remainingTime(deadline, ceiling = 60000) {
+  const ms = Math.min(ceiling, deadline - Date.now());
+  if (ms <= 0) throw new Error('Rendered capture time budget exceeded');
+  return ms;
+}
+
+/** One rendered page; do not retrieve browser response bodies in Node. */
+export async function capturePage(browser, pageUrl, { timeoutMs = 25000, maxAssets = 800, maxRequests = 512 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+  let timer;
   try {
-    const res = await page.goto(pageUrl, { waitUntil: 'networkidle', timeout: timeoutMs });
-    status = res?.status() || 0;
-  } catch (e) {
-    // networkidle can time out on long-polling sites; fall back to load
-    try {
-      const res = await page.goto(pageUrl, { waitUntil: 'load', timeout: timeoutMs });
-      status = res?.status() || 0;
-      await page.waitForTimeout(1500);
-    } catch (e2) {
-      error = String(e2.message || e2);
-    }
-  }
-  if (error || status < 200 || status >= 300) {
-    return { ok: false, url: pageUrl, status, error: error || `HTTP ${status || 'no response'}` };
-  }
-  await page.waitForTimeout(300);
-  const data = await page.evaluate(pageExtractSource()).catch((e) => null);
-  if (!data) return { ok: false, url: pageUrl, status, error: 'extraction failed' };
-  return { ok: true, url: pageUrl, status, data, assets: [...assets.entries()] };
-  } finally { await context.close(); }
+    const page = await context.newPage();
+    const hints = new Set();
+    let requests = 0;
+    let exceeded = false;
+    // Admission limit mitigates runaway pages. Browser-process memory/egress
+    // are still the responsibility of the isolated environment.
+    if (context.route) await context.route('**/*', async route => {
+      requests++;
+      if (requests > maxRequests) { exceeded = true; await route.abort(); return; }
+      if (!['GET', 'HEAD'].includes(route.request().method())) { await route.abort(); return; }
+      await route.continue();
+    });
+    page.on('response', res => {
+      if (res.status() >= 200 && res.status() < 300) recordAssetHint(hints, res.url(), res.request().resourceType(), maxAssets);
+    });
+    const run = async () => {
+      const response = await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: remainingTime(deadline) });
+      const status = response?.status() || 0;
+      if (status < 200 || status >= 300) return { ok: false, url: pageUrl, status, error: `HTTP ${status || 'no response'}` };
+      // A slow analytics request should not force a second navigation.
+      if (page.waitForLoadState) await page.waitForLoadState('networkidle', { timeout: Math.min(2000, remainingTime(deadline)) }).catch(() => {});
+      if (exceeded) throw new Error('Browser request count exceeds page limit');
+      const data = await page.evaluate(pageExtractSource());
+      if (!data) throw new Error('Extraction failed');
+      if (Buffer.byteLength(JSON.stringify(data)) > 2 * 1024 * 1024) throw new Error('Rendered DOM output exceeds 2 MiB');
+      if (exceeded) throw new Error('Browser request count exceeds page limit');
+      return { ok: true, url: pageUrl, status, data, assets: [...hints] };
+    };
+    return await Promise.race([run(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Rendered page time budget exceeded')), remainingTime(deadline));
+    })]).catch(error => ({ ok: false, url: pageUrl, status: 0, error: String(error.message || error) }));
+  } finally { clearTimeout(timer); await context.close(); }
 }
 
 /**
  * Crawl + capture a whole site. Returns pages with section skeletons,
- * every asset response body, sitemap routes and a summary report.
+ * bounded static asset bodies, sitemap routes and a summary report.
  */
 export async function captureSite(options = {}) {
   const started = Date.now();
@@ -113,30 +111,30 @@ export async function captureSite(options = {}) {
   const maxPages = Math.max(1, Math.min(Number(options.maxPages ?? 20), 200));
   const maxDepth = Math.max(0, Math.min(Number(options.maxDepth ?? 2), 6));
   const timeoutMs = Math.max(5000, Math.min(Number(options.timeoutMs ?? 25000), 60000));
-  const maxAssets = Math.max(50, Math.min(Number(options.maxAssets ?? 800), 4000));
+  const maxAssets = Math.max(0, Math.min(Number(options.maxAssets ?? 800), 4000));
 
   if (![maxPages, maxDepth, timeoutMs, maxAssets].every(Number.isSafeInteger)) throw new Error('Capture limits must be integers');
-  const sitemapUrls = await fetchSitemaps(origin, { timeoutMs });
+  const maxRuntimeMs = Math.min(15 * 60_000, Number(options.maxRuntimeMs ?? 5 * 60_000));
+  if (!Number.isSafeInteger(maxRuntimeMs) || maxRuntimeMs < 1) throw new Error('Invalid capture time budget');
+  const deadline = started + maxRuntimeMs;
+  const remaining = () => remainingTime(deadline, timeoutMs);
+  const assetBudget = createResponseBudget(128 * 1024 * 1024);
+  const domBudget = createResponseBudget(16 * 1024 * 1024);
+  const sitemapUrls = await fetchSitemaps(origin, { remaining, budget: assetBudget });
   // the start URL always comes first so small page caps keep the home page
   const routeOrder = mergeRoutes([startUrl, ...sitemapUrls], [startUrl], origin, { maxPages });
 
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.SITEMIRROR_CHROMIUM_PATH || undefined });
+  const browser = await chromium.launch({ headless: true, timeout: remaining(), executablePath: process.env.SITEMIRROR_CHROMIUM_PATH || undefined });
   try {
   const pages = [];
   const assetBodies = new Map(); // url -> {contentType, body}
-  const failedAssets = new Set();
+  const assetHints = new Set();
   const queued = new Set(routeOrder);
   let queue = routeOrder.map((u, i) => ({ url: u, depth: i === 0 ? 0 : 1 }));
 
-  const onAsset = (url, type, body) => {
-    if (!body) { failedAssets.add(url); return; }
-    if (assetBodies.size >= maxAssets && !assetBodies.has(url)) return;
-    assetBodies.set(url, { contentType: type, body });
-  };
-
   while (queue.length && pages.length < maxPages) {
-    const batch = queue.splice(0, 3);
-    const results = await mapLimit(batch, 3, (item) => capturePage(browser, item.url, { timeoutMs, onAsset }));
+    const batch = queue.splice(0, Math.min(3, maxPages - pages.length));
+    const results = await mapLimit(batch, 3, (item) => capturePage(browser, item.url, { timeoutMs: remaining(), maxAssets }));
     let backoff = false;
     for (let i = 0; i < results.length; i++) {
       const item = batch[i];
@@ -153,6 +151,8 @@ export async function captureSite(options = {}) {
         continue;
       }
       const d = result.data;
+      domBudget.consume(Buffer.byteLength(JSON.stringify(d)));
+      for (const url of result.assets) if (assetHints.size < maxAssets) assetHints.add(url);
       pages.push({
         url: item.url,
         route: routePath(item.url),
@@ -169,53 +169,48 @@ export async function captureSite(options = {}) {
       const discovered = [];
       for (const raw of d.linkUrls) {
         const u = normalizeRouteUrl(raw, item.url, origin);
-        if (u && !queued.has(u) && !new URL(u).pathname.match(/\.(png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|woff2?|ttf|otf|eot|mp4|webm|mp3|pdf|zip|xml|json|txt)$/i)) {
+        if (u && item.depth < maxDepth && queued.size < maxPages && !queued.has(u) && !new URL(u).pathname.match(/\.(png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|woff2?|ttf|otf|eot|mp4|webm|mp3|pdf|zip|xml|json|txt)$/i)) {
           queued.add(u);
           discovered.push({ url: u, depth: item.depth + 1 });
         }
       }
-      for (const dsc of discovered) {
-        if (dsc.depth <= maxDepth && pages.length + queue.length < maxPages) queue.push(dsc);
+      queue.push(...discovered);
+    }
+    if (backoff) await new Promise((r) => setTimeout(r, Math.min(6000, remaining())));
+    remaining();
+  }
+  // Browser response bodies may be unbounded/decompressed. Download only
+  // public static asset URLs with the independent streaming transport.
+  const attempted = new Set();
+  const download = async (wanted) => {
+    for (let offset = 0; offset < wanted.length; offset += 6) {
+      assetBudget.consume();
+      const batch = wanted.slice(offset, offset + 6);
+      const results = await mapLimit(batch, 6, async (url) => {
+        attempted.add(url);
+        const res = await fetchResource(url, { timeoutMs: remaining(), budget: assetBudget, headers: { 'user-agent': CHROME_UA } });
+        return { url, res };
+      });
+      assetBudget.consume();
+      for (const { url, res } of results) {
+        if (res.ok && !looksLikeErrorPage(res)) assetBodies.set(url, { contentType: res.contentType, body: res.body });
       }
     }
-    if (backoff) await new Promise((r) => setTimeout(r, 6000));
-    else await new Promise((r) => setTimeout(r, 300));
-  }
-  // Static retrieval uses the public-only pinned fetch policy, not the browser's
-  // separate unrestricted API request context.
-  const fetchViaBrowser = async (url) => {
-    const r = await fetchResource(url, { timeoutMs, headers: { 'user-agent': CHROME_UA, referer: startUrl } });
-    return r.ok ? { contentType: r.contentType, body: r.body } : null;
   };
-
-  if (failedAssets.size && assetBodies.size < maxAssets) {
-    const retry = [...failedAssets].filter((u) => !assetBodies.has(u)).slice(0, maxAssets - assetBodies.size);
-    const fetched = await mapLimit(retry, 6, async (u) => ({ u, got: await fetchViaBrowser(u) }));
-    for (const { u, got } of fetched) {
-      if (got && !looksLikeErrorPage(got, u)) assetBodies.set(u, got);
-    }
-  }
-
-  // fetch assets referenced inside CSS files but never requested by the
-  // browser (e.g. font fallback formats like .eot/.ttf that a Chromium
-  // page never downloads, leaving dead relative paths in the CSS)
-  if (assetBodies.size < maxAssets) {
-    const cssRefs = [];
+  await download([...assetHints]);
+  for (let level = 0; level < 3 && attempted.size < maxAssets; level++) {
+    const wanted = new Set();
     for (const [url, info] of assetBodies) {
-      if (!String(info.contentType || '').includes('text/css') || !info.body) continue;
+      if (!String(info.contentType || '').includes('text/css')) continue;
       for (const m of info.body.toString('utf8').matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
-        if (m[2].startsWith('data:')) continue;
         const abs = normalizeUrl(m[2], url);
-        if (abs && isHttp(abs) && !assetBodies.has(abs) && !cssRefs.includes(abs)) cssRefs.push(abs);
+        if (abs && abs.length <= 4096 && isHttp(abs) && !attempted.has(abs) && attempted.size + wanted.size < maxAssets) wanted.add(abs);
       }
     }
-    const wanted = cssRefs.slice(0, maxAssets - assetBodies.size);
-    const fetched = await mapLimit(wanted, 6, async (u) => ({ u, got: await fetchViaBrowser(u) }));
-    for (const { u, got } of fetched) {
-      if (got && !looksLikeErrorPage(got, u)) assetBodies.set(u, got);
-    }
+    if (!wanted.size) break;
+    await download([...wanted]);
   }
-
+  remaining();
 
   // assign local asset files: only assets whose body we actually hold,
   // so generated pages never reference files that were not written
