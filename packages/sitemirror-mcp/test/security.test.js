@@ -126,3 +126,28 @@ test('mirror never overwrites an existing output or treats a failed start page a
     else process.env.SITEMIRROR_FIXTURE_ORIGIN = previous;
   }
 })));
+
+test('shared response budget stops asset downloads during reading and prevents a partial report', async () => withTemp(async (dir) => {
+  let assetRequests = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/') return res.writeHead(200, {'Content-Type':'text/html'}).end('<html>' + Array.from({length:10},(_,i)=>`<img src="/asset-${i}.png">`).join('') + '</html>');
+    assetRequests++;
+    res.writeHead(200, {'Content-Type':'image/png'});
+    const chunks = setInterval(() => { if (!res.destroyed) res.write(Buffer.alloc(300)); }, 5);
+    res.on('close', () => clearInterval(chunks));
+    const timer=setTimeout(()=>res.end(),300);
+    res.on('close',()=>clearTimeout(timer));
+  });
+  await new Promise((resolve,reject) => server.once('error',reject).listen(0,'127.0.0.1',resolve));
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const previous=process.env.SITEMIRROR_FIXTURE_ORIGIN;
+  process.env.SITEMIRROR_FIXTURE_ORIGIN=origin;
+  try {
+    await assert.rejects(mirror({url:origin,outDir:path.join(dir,'bounded'),respectRobots:false,concurrency:2,maxTotalBytes:2000}),{code:'BUDGET_EXCEEDED'});
+    assert.equal(assetRequests,2,'no later batch starts after the aggregate budget is exceeded');
+    assert.equal(await fs.stat(path.join(dir,'bounded','mirror-report.json')).catch(()=>null),null);
+  } finally {
+    if (previous===undefined) delete process.env.SITEMIRROR_FIXTURE_ORIGIN; else process.env.SITEMIRROR_FIXTURE_ORIGIN=previous;
+    await new Promise(resolve=>server.close(resolve));
+  }
+}));

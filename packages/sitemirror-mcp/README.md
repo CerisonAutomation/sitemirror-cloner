@@ -122,7 +122,7 @@ sitemap.txt           the pages that were copied
 ## Prove it works
 
 ```bash
-npm test              # 5 unit tests, no network
+npm test              # 13 unit/security tests, synthetic localhost fixtures
 npm run selftest      # 25 end-to-end checks against a local fixture site
 node scripts/real-check.mjs https://example.com/
 ```
@@ -157,6 +157,6 @@ MIT.
 
 ## Safety defaults
 
-Only public HTTP(S) addresses are fetched; redirect targets are checked independently and DNS results are validated before the connection. Response limits are streamed (not checked after a complete download), and each mirror has a 128 MiB captured-response budget. `SITEMIRROR_FIXTURE_ORIGIN` permits one exact `http://127.0.0.1:<port>` fixture origin for an operator's local tests. Never set it on an untrusted service.
+Only public HTTP(S) addresses are fetched; redirect targets are checked independently and DNS results are validated before the connection. Response limits are streamed (not checked after a complete download), and each mirror shares a hard 128 MiB response-body download budget across pages, robots.txt and assets, including chunks from partial responses. The budget is debited before retaining chunks; subsequent asset batches are not started once exceeded. This is not a total process-heap limit. `SITEMIRROR_FIXTURE_ORIGIN` permits one exact `http://127.0.0.1:<port>` fixture origin for an operator's local tests. Never set it on an untrusted service.
 
 New mirrors require new folders; the MCP interface does not accept a filesystem destination. Serve and delete accept only managed direct child clone directories, and delete needs an explicit name plus confirmation. The preview is loopback-only, rejects traversal and symlink escapes, disables scripts/forms and external resource requests, and returns 404 for missing files. It is a static study preview, not an interactive replica. Do not open downloaded HTML directly outside these protections. Local filesystem races and network-layer egress controls remain the operator's responsibility.

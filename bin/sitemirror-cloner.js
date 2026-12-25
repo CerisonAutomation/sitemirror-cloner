@@ -15,6 +15,7 @@ import path from 'node:path';
 import { captureSite } from '../src/capture.js';
 import { generateApp } from '../src/generate.js';
 import { verifySite, summarizeVerification } from '../src/verify.js';
+import { startNextPreview } from '../src/next-preview.js';
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -30,20 +31,6 @@ function parseArgs(argv) {
   return args;
 }
 
-const freePort = () => 30000 + Math.floor(Math.random() * 20000);
-
-async function waitForServer(url, timeoutMs = 90000) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    try {
-      const res = await fetch(url);
-      if (res.status < 500) return true;
-    } catch { /* not up yet */ }
-    await new Promise((r) => setTimeout(r, 800));
-  }
-  return false;
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const command = args._[0];
@@ -51,18 +38,16 @@ async function main() {
   if (command === 'verify') {
     const appDir = path.resolve(args._[1] || '.');
     const report = JSON.parse(await fs.readFile(path.join(appDir, 'clone-report.json'), 'utf8'));
-    const port = freePort();
     const liveBaseUrl = args['live-url'] || report.origin;
-    const child = spawn(process.execPath, [path.join(appDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: appDir, stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' } });
+    const preview = await startNextPreview(appDir);
     try {
-      const up = await waitForServer(`http://127.0.0.1:${port}/`);
-      if (!up) throw new Error('next start did not come up; run `npm run build` in the app first');
-      const result = await verifySite({ appDir, baseUrl: `http://127.0.0.1:${port}`, liveBaseUrl, routes: report.pages.map((p) => p.route) });
+      const result = await verifySite({ appDir, baseUrl: preview.baseUrl, liveBaseUrl, routes: report.pages.map((p) => p.route) });
+      if (preview.child.exitCode !== null || preview.child.signalCode !== null) throw new Error('Next verification process exited');
       await fs.writeFile(path.join(appDir, 'verify-report.json'), JSON.stringify(result, null, 2));
       console.log(summarizeVerification(result));
       process.exitCode = result.totals.failed ? 1 : 0;
     } finally {
-      child.kill('SIGTERM');
+      await preview.stop();
     }
     return;
   }
@@ -102,16 +87,15 @@ async function main() {
   await run(process.execPath, [path.resolve(outDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'build'], { cwd: outDir });
 
   console.log('[4/4] verifying ...');
-  const port = freePort();
-  const child = spawn(process.execPath, [path.resolve(outDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: outDir, stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' } });
+  const preview = await startNextPreview(outDir);
   try {
-    if (!(await waitForServer(`http://127.0.0.1:${port}/`))) throw new Error('generated app did not start');
-    const result = await verifySite({ appDir: outDir, baseUrl: `http://127.0.0.1:${port}`, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route) });
+    const result = await verifySite({ appDir: outDir, baseUrl: preview.baseUrl, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route) });
+    if (preview.child.exitCode !== null || preview.child.signalCode !== null) throw new Error('Next verification process exited');
     await fs.writeFile(path.join(outDir, 'verify-report.json'), JSON.stringify(result, null, 2));
     console.log(summarizeVerification(result));
     process.exitCode = result.totals.failed ? 1 : 0;
   } finally {
-    child.kill('SIGTERM');
+    await preview.stop();
   }
 }
 

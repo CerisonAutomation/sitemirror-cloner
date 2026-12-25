@@ -107,7 +107,24 @@ export function validateFetchUrl(raw, allowedLocalOrigin = '') {
   return url;
 }
 
-export async function readBoundedBody(response, maxBytes) {
+// Shared across all in-flight downloads; JavaScript executes each synchronous
+// debit atomically before a chunk is retained. Failed/partial downloads count.
+export function createResponseBudget(maxBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('Invalid response budget');
+  let consumed = 0;
+  let exceeded = false;
+  const fail = () => Object.assign(new Error(`Mirror exceeded ${maxBytes} byte total response budget`), { code: 'BUDGET_EXCEEDED' });
+  return {
+    get consumed() { return consumed; },
+    get exceeded() { return exceeded; },
+    consume(bytes = 0) {
+      if (exceeded || consumed + bytes > maxBytes) { exceeded = true; throw fail(); }
+      consumed += bytes;
+    }
+  };
+}
+
+export async function readBoundedBody(response, maxBytes, budget) {
   const length = Number(response.headers.get('content-length'));
   if (Number.isFinite(length) && length > maxBytes) {
     await response.body?.cancel();
@@ -122,16 +139,17 @@ export async function readBoundedBody(response, maxBytes) {
       const { done, value } = await reader.read();
       if (done) return Buffer.concat(chunks, received);
       received += value.byteLength;
-      if (received > maxBytes) {
-        await reader.cancel();
-        throw new Error(`Response exceeds ${maxBytes} bytes`);
-      }
+      budget?.consume(value.byteLength);
+      if (received > maxBytes) throw new Error(`Response exceeds ${maxBytes} bytes`);
       chunks.push(Buffer.from(value));
     }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
   } finally { reader.releaseLock(); }
 }
 
-export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {}, allowedLocalOrigin = process.env.SITEMIRROR_FIXTURE_ORIGIN || '' } = {}) {
+export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {}, allowedLocalOrigin = process.env.SITEMIRROR_FIXTURE_ORIGIN || '', budget } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     return { ok: false, url, status: 0, error: 'Invalid fetch limits' };
   }
@@ -150,6 +168,7 @@ export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 10
   let requestHeaders = { 'user-agent': UA, accept: '*/*', ...headers };
   try {
     for (let redirects = 0; redirects <= 5; redirects++) {
+      budget?.consume();
       const target = validateFetchUrl(current, allowedLocalOrigin);
       const res = await fetch(target, {
         redirect: 'manual', dispatcher: agent, signal: controller.signal,
@@ -166,13 +185,13 @@ export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 10
         await res.body?.cancel();
         return { ok: false, url, finalUrl: target.toString(), status: res.status, error: `HTTP ${res.status}` };
       }
-      const body = await readBoundedBody(res, maxBytes);
+      const body = await readBoundedBody(res, maxBytes, budget);
       return { ok: true, url, finalUrl: target.toString(), status: res.status,
         contentType: res.headers.get('content-type') || '', body };
     }
     throw new Error('Too many redirects');
   } catch (error) {
-    return { ok: false, url, status: 0, error: String(error.message || error) };
+    return { ok: false, url, status: 0, code: error.code, error: String(error.message || error) };
   } finally {
     clearTimeout(timer);
     await agent.destroy();

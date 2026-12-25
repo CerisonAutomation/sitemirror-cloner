@@ -39,7 +39,7 @@ The generated app is a normal Next.js project:
 
 ```bash
 cd cloned-site
-npm install
+npm ci
 npm run dev       # http://localhost:3000
 npm run build && npm start
 ```
@@ -54,7 +54,7 @@ SITEMIRROR_TRUSTED_BROWSER=1 npm run verify -- ./cloned-site
 
 ```bash
 npm test          # unit tests (routes, links, section planning, JSX) + sitemirror-mcp package tests
-npm run test:e2e  # full pipeline against https://eleventy-base-blog.netlify.app
+npm run test:e2e  # full pipeline against a synthetic loopback fixture
 ```
 
 ## Verification contract
@@ -65,7 +65,7 @@ npm run test:e2e  # full pipeline against https://eleventy-base-blog.netlify.app
 - Run the automated tests with `npm ci && npm test` (Node 22+). Tests for visual comparison use synthetic PNGs and don't require a browser or external website.
 
 ## Deployment boundary
-This is a developer CLI for authorized sites. Do not expose it directly as an unrestricted network-facing crawler: isolate its execution, restrict network egress, and use only a disposable output directory. Review generated content and assets before publication. The default end-to-end command uses a public example site, so external availability and browser installation are prerequisites.
+This is a developer CLI for authorized sites. Do not expose it directly as an unrestricted network-facing crawler: isolate its execution, restrict network egress, and use only a disposable output directory. Review generated content and assets before publication. The default end-to-end command uses a synthetic loopback fixture, with browser installation as a prerequisite.
 
 ## Agents
 
@@ -94,3 +94,5 @@ MIT - see `LICENSE` (Copyright (c) 2026 CerisonAutomation) and `packages/sitemir
 `npm run test:e2e` starts a synthetic two-page fixture on loopback, runs the actual CLI, installs/builds a generated Next.js app in a fresh temporary directory, starts Next on loopback and checks both page routes at desktop and mobile widths. Install the matching Playwright Chromium runtime first (`npx playwright install chromium`); to select a separately installed compatible browser, set `SITEMIRROR_CHROMIUM_PATH` to its absolute executable path. The default fixture explicitly grants its own loopback origin for testing; external `E2E_URL` targets require the trusted browser opt-in and separate authorization. The generated app and reports remain in the printed temporary directory for inspection. Generated apps receive a checked-in package lock with the tested direct versions and transitive resolution and use `npm ci`.
 
 **Local evidence (2026-12-25):** Node 24.24.0, npm 11.21.3, Next.js 16.5.3, available Chromium headless shell build 1194 selected explicitly. 2/2 captures and 2/2 verifications passed. Root text 1.000 and visual match 0.996 (1440px), 0.986 (390px); about text 1.000 and visual match 0.997, 0.988. The optimized Next production build and TypeScript check passed. A matching browser-version hosted CI run remains unverified. These fixture results are not a guarantee of fidelity for every external site or a network-isolation certification.
+
+**Follow-up independent peer-review regression gate:** Static crawl response budget is now shared and debited during streaming and asset batches stop when the aggregate budget is exceeded. Next verification now waits for readiness from the spawned Next process rather than accepting an unrelated listener on a guessed port. Root tests 29/29, MCP package tests 13/13, and MCP stdio selftest 25/25 passed on Node 24.24.0. The rendered E2E re-run on this change was blocked at capture because the available system Chromium wrapper pointed to a missing executable; the previous browser fixture result above is not a fresh run of this change.

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assetPath, fetchResource, isHttp, mapLimit, normalizeUrl, pagePath, safeName, sha1, stamp, validateFetchUrl } from './util.js';
+import { assetPath, createResponseBudget, fetchResource, isHttp, mapLimit, normalizeUrl, pagePath, safeName, sha1, stamp, validateFetchUrl } from './util.js';
 import { extractRefs, rewriteHtml, rewriteCss } from './rewrite.js';
 
 function isCss(url, contentType) {
@@ -22,8 +22,8 @@ function parseRobots(text) {
   return rules;
 }
 
-async function robotsText(origin) {
-  const res = await fetchResource(new URL('/robots.txt', origin).toString(), { timeoutMs: 8000, maxBytes: 200000 });
+async function robotsText(origin, budget) {
+  const res = await fetchResource(new URL('/robots.txt', origin).toString(), { timeoutMs: 8000, maxBytes: 200000, budget });
   return res.ok ? res.body.toString('utf8') : '';
 }
 
@@ -105,16 +105,15 @@ export async function mirror(options = {}) {
   const seen = new Set();
   const pendingAssets = new Set();
 
-  const robotsRules = respectRobots ? parseRobots(await robotsText(origin)) : [];
+  // An optional lower internal limit enables deterministic adversarial fixtures.
+  // Never allow callers to raise the hard 128 MiB cap.
+  const maxTotalBytes = Math.min(128 * 1024 * 1024, options.maxTotalBytes ?? 128 * 1024 * 1024);
+  const budget = createResponseBudget(maxTotalBytes);
+  const robotsRules = respectRobots ? parseRobots(await robotsText(origin, budget)) : [];
+  budget.consume();
 
   const firstUrl = keepQuery ? target.toString() : stripQuery(target);
   let queue = [{ url: firstUrl, depth: 0 }];
-  let consumedBytes = 0;
-  const maxTotalBytes = 128 * 1024 * 1024;
-  const accept = (res) => {
-    consumedBytes += res.body.length;
-    if (consumedBytes > maxTotalBytes) throw Object.assign(new Error('Mirror exceeded 128 MiB total response budget'), { code: 'BUDGET_EXCEEDED' });
-  };
   const pageUrls = new Set();
 
   while (queue.length && seen.size < maxPages) {
@@ -127,9 +126,10 @@ export async function mirror(options = {}) {
         const rule = robotsRules.find((r) => r && pathname.startsWith(r));
         if (rule) { robotsBlocked.push({ url: item.url, rule }); return null; }
       }
-      return { item, res: await fetchResource(item.url, { timeoutMs, maxBytes }) };
+      return { item, res: await fetchResource(item.url, { timeoutMs, maxBytes, budget }) };
     });
 
+    budget.consume();
     for (const entry of results) {
       if (!entry) continue;
       const { item, res } = entry;
@@ -137,7 +137,6 @@ export async function mirror(options = {}) {
         failures.push({ url: item.url, status: res.status, error: res.error || `HTTP ${res.status}` });
         continue;
       }
-      accept(res);
       const type = res.contentType || '';
       if (!type.includes('html') && type !== '') {
         assets.set(item.url, { file: assetPath(item.url, type), contentType: type, body: res.body, css: false });
@@ -165,21 +164,27 @@ export async function mirror(options = {}) {
   while (pending.length && assets.size < maxAssets && level <= 3) {
     const slice = pending.slice(0, Math.max(0, maxAssets - assets.size));
     pending = pending.slice(slice.length);
-    const downloaded = await mapLimit(slice, concurrency, async (url) => {
-      const res = await fetchResource(url, { timeoutMs, maxBytes });
-      return { url, res };
-    });
     const next = [];
-    for (const { url, res } of downloaded) {
-      if (!res.ok) { failures.push({ url, status: res.status, error: res.error || `HTTP ${res.status}` }); continue; }
-      accept(res);
-      const type = res.contentType || '';
-      const css = isCss(url, type);
-      const file = assetPath(url, type);
-      assets.set(url, { file, contentType: type, body: res.body, css, raw: css ? res.body.toString('utf8') : null, finalUrl: res.finalUrl || url });
-      if (css) {
-        for (const ref of extractRefsRawCss(res.body.toString('utf8'), res.finalUrl || url)) {
-          if (!assets.has(ref) && !next.includes(ref) && isHttp(ref)) next.push(ref);
+    // Await and process only one concurrency-sized group at a time instead of
+    // retaining every result in the asset queue. The shared budget interrupts
+    // each stream before retaining a chunk that would breach the total.
+    for (let offset = 0; offset < slice.length; offset += concurrency) {
+      budget.consume();
+      const downloaded = await mapLimit(slice.slice(offset, offset + concurrency), concurrency, async (url) => {
+        const res = await fetchResource(url, { timeoutMs, maxBytes, budget });
+        return { url, res };
+      });
+      budget.consume();
+      for (const { url, res } of downloaded) {
+        if (!res.ok) { failures.push({ url, status: res.status, error: res.error || `HTTP ${res.status}` }); continue; }
+        const type = res.contentType || '';
+        const css = isCss(url, type);
+        const file = assetPath(url, type);
+        assets.set(url, { file, contentType: type, body: res.body, css, raw: css ? res.body.toString('utf8') : null, finalUrl: res.finalUrl || url });
+        if (css) {
+          for (const ref of extractRefsRawCss(res.body.toString('utf8'), res.finalUrl || url)) {
+            if (!assets.has(ref) && !next.includes(ref) && isHttp(ref)) next.push(ref);
+          }
         }
       }
     }
@@ -217,10 +222,10 @@ export async function mirror(options = {}) {
     name,
     createdAt: new Date().toISOString(),
     durationMs: Date.now() - started,
-    settings: { maxPages, maxDepth, maxAssets, respectRobots, keepQuery },
+    settings: { maxPages, maxDepth, maxAssets, respectRobots, keepQuery, maxTotalBytes },
     pages: pages.map((p) => ({ url: p.url, file: p.file })),
     assets: [...assets.entries()].map(([url, info]) => ({ url, file: info.file, contentType: info.contentType })),
-    totals: { pages: pages.length, assets: assets.size, pageBytes, assetBytes, bytes: pageBytes + assetBytes, failures: failures.length, robotsBlocked: robotsBlocked.length },
+    totals: { pages: pages.length, assets: assets.size, pageBytes, assetBytes, bytes: pageBytes + assetBytes, downloadedBytes: budget.consumed, failures: failures.length, robotsBlocked: robotsBlocked.length },
     failures,
     robotsBlocked,
     notMirrored: [...new Set(failures.map((f) => f.url))]
