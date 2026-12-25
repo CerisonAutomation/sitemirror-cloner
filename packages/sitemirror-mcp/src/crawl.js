@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assetPath, fetchResource, isHttp, mapLimit, normalizeUrl, pagePath, safeName, sha1, stamp } from './util.js';
+import { assetPath, fetchResource, isHttp, mapLimit, normalizeUrl, pagePath, safeName, sha1, stamp, validateFetchUrl } from './util.js';
 import { extractRefs, rewriteHtml, rewriteCss } from './rewrite.js';
 
 function isCss(url, contentType) {
@@ -79,7 +79,7 @@ export async function mirror(options = {}) {
     error.code = 'BAD_URL';
     throw error;
   }
-  const target = new URL(startUrl);
+  const target = validateFetchUrl(startUrl, process.env.SITEMIRROR_FIXTURE_ORIGIN);
   const origin = target.origin;
   const maxPages = Math.max(1, Math.min(Number(options.maxPages ?? 20), 200));
   const maxDepth = Math.max(0, Math.min(Number(options.maxDepth ?? 2), 6));
@@ -87,13 +87,16 @@ export async function mirror(options = {}) {
   const concurrency = Math.max(1, Math.min(Number(options.concurrency ?? 6), 12));
   const timeoutMs = Math.max(2000, Math.min(Number(options.timeoutMs ?? 20000), 60000));
   const maxBytes = Math.max(100000, Math.min(Number(options.maxBytes ?? 25 * 1024 * 1024), 100 * 1024 * 1024));
+  if (![maxPages, maxDepth, maxAssets, concurrency, timeoutMs, maxBytes].every(Number.isSafeInteger)) throw new Error('Crawl limits must be integers');
   const respectRobots = options.respectRobots !== false;
   const keepQuery = options.keepQuery === true;
 
   const home = options.home || path.join(process.env.SITEMIRROR_HOME || path.join(process.cwd(), '.sitemirror'), 'clones');
   const name = options.name ? safeName(options.name) : `${safeName(target.host, 'site')}-${stamp()}`;
   const outDir = options.outDir ? path.resolve(options.outDir) : path.join(home, name);
-  await fs.mkdir(outDir, { recursive: true });
+  await fs.mkdir(path.dirname(outDir), { recursive: true });
+  // A fresh exclusive directory avoids overwrites and pre-existing symlinks.
+  await fs.mkdir(outDir, { mode: 0o700 });
 
   const failures = [];
   const robotsBlocked = [];
@@ -104,11 +107,18 @@ export async function mirror(options = {}) {
 
   const robotsRules = respectRobots ? parseRobots(await robotsText(origin)) : [];
 
-  let queue = [{ url: keepQuery ? startUrl : target.toString(), depth: 0 }];
+  const firstUrl = keepQuery ? target.toString() : stripQuery(target);
+  let queue = [{ url: firstUrl, depth: 0 }];
+  let consumedBytes = 0;
+  const maxTotalBytes = 128 * 1024 * 1024;
+  const accept = (res) => {
+    consumedBytes += res.body.length;
+    if (consumedBytes > maxTotalBytes) throw Object.assign(new Error('Mirror exceeded 128 MiB total response budget'), { code: 'BUDGET_EXCEEDED' });
+  };
   const pageUrls = new Set();
 
-  while (queue.length && pages.length < maxPages) {
-    const batch = queue.splice(0, Math.min(concurrency, maxPages - pages.length));
+  while (queue.length && seen.size < maxPages) {
+    const batch = queue.splice(0, Math.min(concurrency, maxPages - seen.size));
     const results = await mapLimit(batch, concurrency, async (item) => {
       if (seen.has(item.url)) return null;
       seen.add(item.url);
@@ -127,6 +137,7 @@ export async function mirror(options = {}) {
         failures.push({ url: item.url, status: res.status, error: res.error || `HTTP ${res.status}` });
         continue;
       }
+      accept(res);
       const type = res.contentType || '';
       if (!type.includes('html') && type !== '') {
         assets.set(item.url, { file: assetPath(item.url, type), contentType: type, body: res.body, css: false });
@@ -135,16 +146,15 @@ export async function mirror(options = {}) {
       const html = res.body.toString('utf8');
       const pageFile = uniquePagePath(item.url, pageUrls);
       pages.push({ url: item.url, file: pageFile, html, finalUrl: res.finalUrl });
-      if (item.depth >= maxDepth) continue;
       const refs = extractRefs(html, res.finalUrl || item.url);
-      for (const ref of refs.pages) {
+      for (const ref of (item.depth >= maxDepth ? [] : refs.pages)) {
         if (!isHttp(ref)) continue;
         if (new URL(ref).origin !== origin) continue;
-        if (seen.has(ref)) continue;
+        if (seen.has(ref) || queue.length >= maxPages) continue;
         queue.push({ url: keepQuery ? ref : stripQuery(ref), depth: item.depth + 1 });
       }
       for (const ref of refs.assets) {
-        if (!assets.has(ref) && isHttp(ref) && !isBareOrigin(ref)) pendingAssets.add(ref);
+        if (pendingAssets.size < maxAssets && !assets.has(ref) && isHttp(ref) && !isBareOrigin(ref)) pendingAssets.add(ref);
       }
     }
     queue = dedupe(queue);
@@ -162,6 +172,7 @@ export async function mirror(options = {}) {
     const next = [];
     for (const { url, res } of downloaded) {
       if (!res.ok) { failures.push({ url, status: res.status, error: res.error || `HTTP ${res.status}` }); continue; }
+      accept(res);
       const type = res.contentType || '';
       const css = isCss(url, type);
       const file = assetPath(url, type);
@@ -176,6 +187,7 @@ export async function mirror(options = {}) {
     level += 1;
   }
 
+  if (!pages.some(p => p.url === firstUrl)) throw Object.assign(new Error('Start page was not captured as HTML'), { code: 'EMPTY_CAPTURE' });
   const assetMap = new Map();
   for (const [url, info] of assets) assetMap.set(url, info.file);
 

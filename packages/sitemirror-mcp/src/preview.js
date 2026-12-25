@@ -1,6 +1,8 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -18,37 +20,39 @@ export function listPreviews() {
 }
 
 export async function startPreview({ root, port = 0, host = '127.0.0.1' } = {}) {
-  const dir = path.resolve(String(root || ''));
-  const stat = await fs.stat(dir).catch(() => null);
-  if (!stat || !stat.isDirectory()) {
-    const error = new Error(`clone folder not found: ${dir}`);
-    error.code = 'NO_DIR';
-    throw error;
-  }
+  if (!root || host !== '127.0.0.1') throw new Error('Preview requires a folder and loopback host');
+  const dir = await fs.realpath(root);
+  if (!(await fs.stat(dir)).isDirectory()) throw new Error('Preview folder not found');
+  const inside = (file) => file === dir || file.startsWith(dir + path.sep);
   const server = http.createServer(async (req, res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Mirrored pages are untrusted active content. Do not execute copied scripts
+    // or let them make requests to other localhost services / remote sites.
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'");
     try {
+      if (!['GET', 'HEAD'].includes(req.method)) { res.writeHead(405, { Allow: 'GET, HEAD' }).end(); return; }
       const url = new URL(req.url || '/', 'http://localhost');
-      let filePath = path.join(dir, decodeURIComponent(url.pathname));
-      if (!filePath.startsWith(dir)) { res.writeHead(403).end('forbidden'); return; }
-      let info = await fs.stat(filePath).catch(() => null);
-      if (info && info.isDirectory()) { filePath = path.join(filePath, 'index.html'); info = await fs.stat(filePath).catch(() => null); }
-      if (!info) {
-        const fallback = path.join(dir, 'index.html');
-        if (await fs.stat(fallback).catch(() => null)) {
-          res.writeHead(200, { 'content-type': MIME['.html'] });
-          res.end(await fs.readFile(fallback));
-          return;
-        }
-        res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
-        return;
-      }
-      res.writeHead(200, { 'content-type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream' });
-      res.end(await fs.readFile(filePath));
+      const requested = path.resolve(dir, '.' + decodeURIComponent(url.pathname));
+      if (!inside(requested)) { res.writeHead(403).end('forbidden'); return; }
+      let filePath = await fs.realpath(requested).catch(() => null);
+      if (filePath && !inside(filePath)) { res.writeHead(403).end('forbidden'); return; }
+      if (filePath && (await fs.stat(filePath)).isDirectory()) filePath = await fs.realpath(path.join(filePath, 'index.html')).catch(() => null);
+      if (!filePath) { res.writeHead(404).end('not found'); return; }
+      if (!inside(filePath)) { res.writeHead(403).end('forbidden'); return; }
+      const info = await fs.stat(filePath);
+      if (!info.isFile()) { res.writeHead(404).end('not found'); return; }
+      res.writeHead(200, { 'content-type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream', 'content-length': info.size });
+      if (req.method === 'HEAD') res.end();
+      else await pipeline(createReadStream(filePath), res);
     } catch (error) {
-      res.writeHead(500).end(String(error.message || error));
+      if (!res.headersSent) res.writeHead(error instanceof URIError ? 400 : 500).end('request failed');
+      else res.destroy();
     }
   });
-  await new Promise((resolve) => server.listen(port, host, resolve));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolve);
+  });
   const actual = server.address().port;
   const id = `preview-${actual}`;
   const entry = { id, url: `http://${host}:${actual}/`, root: dir, server, startedAt: new Date().toISOString() };

@@ -164,7 +164,9 @@ async function writeAssets(outDir, capture) {
   let bytes = 0;
   for (const asset of capture.assets) {
     if (!asset.body) continue;
-    const full = path.join(outDir, 'public', asset.file);
+    const publicRoot = path.join(outDir, 'public');
+    const full = path.resolve(publicRoot, asset.file);
+    if (!full.startsWith(publicRoot + path.sep)) throw new Error('Asset path escapes output root');
     await fs.mkdir(path.dirname(full), { recursive: true });
     let body = asset.body;
     const type = String(asset.contentType || '');
@@ -209,9 +211,22 @@ function stylesheetList(capture, outDir) {
 export async function generateApp(capture, options = {}) {
   const outDir = path.resolve(options.outDir);
   const maxSectionsPerPage = Math.max(1, Math.min(Number(options.maxSectionsPerPage ?? 60), 200));
-  await fs.mkdir(outDir, { recursive: true });
-
-  const okPages = capture.pages.filter((p) => p.ok);
+  if (!capture.pages.length || capture.pages.some((page) => !page.ok)) throw new Error('Generation requires a complete non-empty page capture');
+  const okPages = capture.pages;
+  const routeDirs = new Set();
+  const dataSlugs = new Set();
+  for (const page of okPages) {
+    const dir = appDirFor(page.route);
+    const slug = dir ? dir.replace(/\//g, '__') : 'home';
+    if (dir.split('/').some(s => s === '.' || s === '..') || routeDirs.has(dir.toLowerCase()) || dataSlugs.has(slug.toLowerCase())) {
+      throw new Error(`Ambiguous or unsafe output route: ${page.route}`);
+    }
+    routeDirs.add(dir.toLowerCase());
+    dataSlugs.add(slug.toLowerCase());
+  }
+  // Refuse to overwrite any existing project, including symlinks.
+  await fs.mkdir(path.dirname(outDir), { recursive: true });
+  await fs.mkdir(outDir, { mode: 0o700 });
   const pageUrls = okPages.map((p) => p.url);
   const maps = buildRewriteMaps(pageUrls, [...capture.assetFiles.keys()], capture.assetFiles);
   const { assetBytes } = await writeAssets(outDir, capture);
@@ -270,7 +285,7 @@ export async function generateApp(capture, options = {}) {
   const pageFiles = [];
   for (const page of okPages) {
     const sections = (plan.sectionsByPage.get(page.route) || []).slice(0, maxSectionsPerPage);
-    const dataSlug = page.route === '/' ? 'home' : page.route.replace(/^\/+|\/+$/g, '').replace(/\//g, '__');
+    const dataSlug = appDirFor(page.route).replace(/\//g, '__') || 'home';
     await fs.writeFile(
       path.join(outDir, 'data', 'pages', `${dataSlug}.json`),
       JSON.stringify({ route: page.route, title: page.title, description: page.description, sections }, null, 2)

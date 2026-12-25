@@ -12,7 +12,11 @@ export async function listClones() {
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(root, entry.name);
-    const report = await fs.readFile(path.join(dir, 'mirror-report.json'), 'utf8').then(JSON.parse).catch(() => null);
+    const reportPath = path.join(dir, 'mirror-report.json');
+    const stat = await fs.lstat(reportPath).catch(() => null);
+    if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) continue;
+    const report = await fs.readFile(reportPath, 'utf8').then(JSON.parse).catch(() => null);
+    if (!report) continue;
     out.push({
       name: entry.name,
       dir,
@@ -30,26 +34,24 @@ export async function listClones() {
 export async function resolveClone(nameOrPath) {
   if (!nameOrPath) {
     const list = await listClones();
-    if (!list.length) {
-      const error = new Error('no clones yet: run mirror_site first');
-      error.code = 'NO_CLONES';
-      throw error;
-    }
-    return list[0];
+    if (!list.length) throw Object.assign(new Error('no clones yet: run mirror_site first'), { code: 'NO_CLONES' });
+    nameOrPath = list[0].name;
   }
+  const root = await fs.realpath(clonesRoot());
   const raw = String(nameOrPath);
-  if (raw.includes('/') || raw.includes('\\')) {
-    const stat = await fs.stat(raw).catch(() => null);
-    if (stat?.isDirectory()) return { name: path.basename(raw), dir: path.resolve(raw) };
+  const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+  // Only direct, non-symlink child directories created by the mirror tool.
+  const stat = await fs.lstat(candidate).catch(() => null);
+  if (path.dirname(candidate) !== root || !stat?.isDirectory() || stat.isSymbolicLink() ||
+    await fs.realpath(candidate) !== candidate) {
+    throw Object.assign(new Error('No managed clone with that name or path'), { code: 'NO_CLONE' });
   }
-  const dir = path.join(clonesRoot(), raw);
-  const stat = await fs.stat(dir).catch(() => null);
-  if (!stat?.isDirectory()) {
-    const error = new Error(`no clone named "${raw}". Use list_clones to see the names.`);
-    error.code = 'NO_CLONE';
-    throw error;
+  const reportPath = path.join(candidate, 'mirror-report.json');
+  const reportStat = await fs.lstat(reportPath).catch(() => null);
+  if (!reportStat?.isFile() || reportStat.isSymbolicLink()) {
+    throw Object.assign(new Error('Directory is not a managed clone'), { code: 'NO_CLONE' });
   }
-  return { name: raw, dir };
+  return { name: path.basename(candidate), dir: candidate };
 }
 
 export async function deleteClone(name, confirm) {
@@ -58,6 +60,7 @@ export async function deleteClone(name, confirm) {
     error.code = 'NEEDS_CONFIRM';
     throw error;
   }
+  if (!name) throw Object.assign(new Error('Specify the clone to delete'), { code: 'NO_CLONE' });
   const clone = await resolveClone(name);
   await fs.rm(clone.dir, { recursive: true, force: true });
   return { deleted: true, name: clone.name, dir: clone.dir };

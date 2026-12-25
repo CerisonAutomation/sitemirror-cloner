@@ -20,9 +20,9 @@ Optional: `--puck` also emits a Puck-compatible config (`puck/config.tsx`) and p
 ```bash
 npm ci
 npx playwright install chromium
-npm run clone -- https://example.com ./cloned-site
+SITEMIRROR_TRUSTED_BROWSER=1 npm run clone -- https://example.com ./cloned-site
 # or:
-npx sitemirror-cloner https://example.com ./cloned-site
+SITEMIRROR_TRUSTED_BROWSER=1 npx sitemirror-cloner https://example.com ./cloned-site
 ```
 
 Options:
@@ -47,7 +47,7 @@ npm run build && npm start
 Verify an existing generated app (must be built first):
 
 ```bash
-npm run verify -- ./cloned-site
+SITEMIRROR_TRUSTED_BROWSER=1 npm run verify -- ./cloned-site
 ```
 
 ## Tests
@@ -81,3 +81,10 @@ This is a developer CLI for authorized sites. Do not expose it directly as an un
 ## Licence and courtesy note
 
 MIT - see `LICENSE` (Copyright (c) 2026 CerisonAutomation) and `packages/sitemirror-mcp/LICENSE` for the upstream package. Clone only what you may copy: the cloned site's content and design remain the property of their owner. Publish a clone only if you have the right to use it.
+
+## Security boundary and verification
+
+- The static MCP mirror uses bounded streaming downloads, validates each redirect and pins public DNS answers at socket connection time. It rejects private/special IP destinations, credentials in URLs and mixed private/public DNS results. This is an application-level control, not a substitute for an egress firewall.
+- The rendered CLI executes website code in Chromium and **does not have equivalent network isolation**. It is disabled by default; `SITEMIRROR_TRUSTED_BROWSER=1` is an explicit operator opt-in for an authorized, trusted target **inside an isolated environment with network egress controls**. Do not expose it as an untrusted multi-tenant web service. Do not use this flag to process arbitrary URLs.
+- Generation refuses a partial/empty capture and existing output folders. Choose a fresh destination every run. Failed generation is not a production release; review fidelity manually as well as running the automated checks.
+- Use `npm ci --ignore-scripts && npm test` to exercise synthetic network, filesystem, verification and MCP stdio fixtures. The full browser pipeline requires separate Chromium installation and a sandbox with controlled egress.

@@ -87,7 +87,8 @@ const INSTRUCTIONS = [
 async function callTool(name, args = {}) {
   switch (name) {
     case 'mirror_site': {
-      const report = await mirror(args);
+      const { url, maxPages, maxDepth, maxAssets, name, keepQuery, respectRobots } = args;
+      const report = await mirror({ url, maxPages, maxDepth, maxAssets, name, keepQuery, respectRobots });
       return {
         summary: `Copied ${report.totals.pages} pages and ${report.totals.assets} files (${(report.totals.bytes / 1024 / 1024).toFixed(2)} MB) in ${(report.durationMs / 1000).toFixed(1)}s.`,
         name: report.name,
@@ -99,7 +100,7 @@ async function callTool(name, args = {}) {
       };
     }
     case 'design_tokens':
-      return designTokens(args);
+      return designTokens({ url: args.url, maxStylesheets: args.maxStylesheets });
     case 'list_clones':
       return { clones: await listClones(), previews: listPreviews() };
     case 'serve_clone': {

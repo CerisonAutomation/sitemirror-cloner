@@ -5,9 +5,10 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 
 const URL_TARGET = process.env.E2E_URL || 'https://eleventy-base-blog.netlify.app/';
-const OUT = process.env.E2E_OUT || path.join(process.cwd(), '.work', 'e2e-app');
+const OUT = process.env.E2E_OUT || path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'sitemirror-e2e-')), 'app');
 
 function run(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -18,7 +19,7 @@ function run(cmd, args, opts = {}) {
 
 async function main() {
   console.log(`== e2e: cloning ${URL_TARGET} into ${OUT}`);
-  await fs.rm(OUT, { recursive: true, force: true });
+  // The generator requires a new output directory; never delete existing data.
   await run('node', ['bin/sitemirror-cloner.js', URL_TARGET, OUT, '--max-pages', '5', '--max-depth', '1']);
   const report = JSON.parse(await fs.readFile(path.join(OUT, 'clone-report.json'), 'utf8'));
   const verify = JSON.parse(await fs.readFile(path.join(OUT, 'verify-report.json'), 'utf8'));

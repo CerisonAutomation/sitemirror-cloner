@@ -30,6 +30,7 @@ function collect(css, buckets) {
 }
 
 export async function designTokens({ url, maxStylesheets = 10, timeoutMs = 20000 } = {}) {
+  if (!Number.isInteger(maxStylesheets) || maxStylesheets < 1 || maxStylesheets > 30) throw new Error('maxStylesheets must be an integer from 1 to 30');
   const startUrl = String(url || '').trim();
   if (!/^https?:\/\//i.test(startUrl)) {
     const error = new Error('url must start with http:// or https://');

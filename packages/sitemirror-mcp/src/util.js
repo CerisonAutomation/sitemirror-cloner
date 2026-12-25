@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import dns from 'node:dns/promises';
+import { isIP } from 'node:net';
+import ipaddr from 'ipaddr.js';
+import { Agent } from 'undici';
 
 export const UA = 'SiteMirrorMCP/0.1 (+keyless static mirror)';
 
@@ -14,7 +18,7 @@ export function stamp(date = new Date()) {
 
 export function safeName(input, fallback = 'root') {
   const cleaned = String(input || '').replace(/[^\w.\-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-  return cleaned || fallback;
+  return !cleaned || cleaned === '.' || cleaned === '..' ? fallback : cleaned;
 }
 
 const MIME_EXT = {
@@ -74,31 +78,104 @@ export async function mapLimit(items, limit, worker) {
 
 export const CHROME_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {} } = {}) {
+// A public-only connection policy: validate literal addresses before the socket
+// opens, and use the exact validated DNS answers for the socket lookup.
+export function isPublicAddress(address) {
+  try { return ipaddr.process(address).range() === 'unicast'; }
+  catch { return false; }
+}
+
+export async function resolvePublicAddresses(hostname, lookup = dns.lookup) {
+  const answers = await lookup(hostname, { all: true, verbatim: true });
+  if (!answers.length || answers.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error('DNS returned a non-public address');
+  }
+  return answers;
+}
+
+export function validateFetchUrl(raw, allowedLocalOrigin = '') {
+  const url = new URL(raw);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('Only credential-free HTTP(S) URLs are allowed');
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const isFixture = hostname === '127.0.0.1' && url.origin === allowedLocalOrigin;
+  if (!isFixture && ((isIP(hostname) && !isPublicAddress(hostname)) ||
+    hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local'))) {
+    throw new Error('Non-public destinations are blocked');
+  }
+  return url;
+}
+
+export async function readBoundedBody(response, maxBytes) {
+  const length = Number(response.headers.get('content-length'));
+  if (Number.isFinite(length) && length > maxBytes) {
+    await response.body?.cancel();
+    throw new Error(`Response exceeds ${maxBytes} bytes`);
+  }
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, received);
+      received += value.byteLength;
+      if (received > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Response exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally { reader.releaseLock(); }
+}
+
+export async function fetchResource(url, { timeoutMs = 20000, maxBytes = 25 * 1024 * 1024, headers = {}, allowedLocalOrigin = process.env.SITEMIRROR_FIXTURE_ORIGIN || '' } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    return { ok: false, url, status: 0, error: 'Invalid fetch limits' };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const agent = new Agent({ connect: { lookup: (hostname, options, callback) => {
+    resolvePublicAddresses(hostname).then((addresses) => {
+      const family = options?.family;
+      const filtered = family ? addresses.filter(a => a.family === family) : addresses;
+      if (!filtered.length) return callback(new Error('No approved address for requested family'));
+      if (options?.all) callback(null, filtered);
+      else callback(null, filtered[0].address, filtered[0].family);
+    }, callback);
+  } } });
+  let current = url;
+  let requestHeaders = { 'user-agent': UA, accept: '*/*', ...headers };
   try {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'user-agent': UA, accept: '*/*', ...headers }
-    });
-    const buffer = Buffer.from(await res.arrayBuffer());
-    if (buffer.length > maxBytes) {
-      return { ok: false, url, finalUrl: res.url, status: res.status, error: 'too large: ' + buffer.length + ' bytes' };
+    for (let redirects = 0; redirects <= 5; redirects++) {
+      const target = validateFetchUrl(current, allowedLocalOrigin);
+      const res = await fetch(target, {
+        redirect: 'manual', dispatcher: agent, signal: controller.signal,
+        headers: requestHeaders
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location')) {
+        await res.body?.cancel();
+        const next = new URL(res.headers.get('location'), target);
+        if (next.origin !== target.origin) requestHeaders = { 'user-agent': UA, accept: '*/*' };
+        current = next.toString();
+        continue;
+      }
+      if (!res.ok) {
+        await res.body?.cancel();
+        return { ok: false, url, finalUrl: target.toString(), status: res.status, error: `HTTP ${res.status}` };
+      }
+      const body = await readBoundedBody(res, maxBytes);
+      return { ok: true, url, finalUrl: target.toString(), status: res.status,
+        contentType: res.headers.get('content-type') || '', body };
     }
-    return {
-      ok: res.ok,
-      url,
-      finalUrl: res.url || url,
-      status: res.status,
-      contentType: res.headers.get('content-type') || '',
-      body: buffer
-    };
+    throw new Error('Too many redirects');
   } catch (error) {
     return { ok: false, url, status: 0, error: String(error.message || error) };
   } finally {
     clearTimeout(timer);
+    await agent.destroy();
   }
 }
 

@@ -4,7 +4,7 @@
 
 import './pwinit.js';
 import { chromium } from 'playwright';
-import { assetPath, fetchResource, isHttp, normalizeUrl, mapLimit, CHROME_UA } from 'sitemirror-mcp/util';
+import { assetPath, fetchResource, isHttp, normalizeUrl, mapLimit, CHROME_UA, validateFetchUrl } from 'sitemirror-mcp/util';
 import { normalizeRouteUrl, mergeRoutes, parseSitemap, isSitemapIndex, looksLikeSitemap, routePath } from './routes.js';
 import { pageExtractSource } from './extract.js';
 import { ensurePw } from './pwpath.js';
@@ -20,7 +20,7 @@ async function fetchSitemaps(origin, { timeoutMs }) {
   const out = [];
   const queue = [new URL('/sitemap.xml', origin).toString()];
   const seen = new Set();
-  while (queue.length && out.length < 2000) {
+  while (queue.length && out.length < 2000 && seen.size < 30) {
     const sitemapUrl = queue.shift();
     if (seen.has(sitemapUrl)) continue;
     seen.add(sitemapUrl);
@@ -29,7 +29,10 @@ async function fetchSitemaps(origin, { timeoutMs }) {
     const xml = res.body.toString('utf8');
     if (isSitemapIndex(xml)) {
       for (const loc of parseSitemap(xml)) {
-        if (looksLikeSitemap(loc)) queue.push(normalizeUrl(loc, sitemapUrl) || loc);
+        if (looksLikeSitemap(loc) && queue.length < 30) {
+          const next = normalizeUrl(loc, sitemapUrl);
+          if (next && new URL(next).origin === origin) queue.push(next);
+        }
       }
       continue;
     }
@@ -40,7 +43,8 @@ async function fetchSitemaps(origin, { timeoutMs }) {
 
 /** One rendered page capture. */
 export async function capturePage(browser, pageUrl, { routeMapHint, timeoutMs = 25000, onAsset } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+  try {
   const page = await context.newPage();
   const assets = new Map(); // url -> {contentType, body}
   page.on('response', async (res) => {
@@ -82,14 +86,13 @@ export async function capturePage(browser, pageUrl, { routeMapHint, timeoutMs = 
     }
   }
   if (error || status < 200 || status >= 300) {
-    await context.close();
     return { ok: false, url: pageUrl, status, error: error || `HTTP ${status || 'no response'}` };
   }
   await page.waitForTimeout(300);
   const data = await page.evaluate(pageExtractSource()).catch((e) => null);
-  await context.close();
   if (!data) return { ok: false, url: pageUrl, status, error: 'extraction failed' };
   return { ok: true, url: pageUrl, status, data, assets: [...assets.entries()] };
+  } finally { await context.close(); }
 }
 
 /**
@@ -98,6 +101,7 @@ export async function capturePage(browser, pageUrl, { routeMapHint, timeoutMs = 
  */
 export async function captureSite(options = {}) {
   const started = Date.now();
+  if (process.env.SITEMIRROR_TRUSTED_BROWSER !== '1') throw new Error('Rendered capture requires SITEMIRROR_TRUSTED_BROWSER=1 in an isolated trusted browser environment; otherwise use the public-only static MCP mirror');
   ensurePw();
   const startUrl = String(options.url || '').trim();
   if (!/^https?:\/\//i.test(startUrl)) {
@@ -105,17 +109,19 @@ export async function captureSite(options = {}) {
     error.code = 'BAD_URL';
     throw error;
   }
-  const origin = new URL(startUrl).origin;
+  const origin = validateFetchUrl(startUrl, process.env.SITEMIRROR_FIXTURE_ORIGIN).origin;
   const maxPages = Math.max(1, Math.min(Number(options.maxPages ?? 20), 200));
   const maxDepth = Math.max(0, Math.min(Number(options.maxDepth ?? 2), 6));
   const timeoutMs = Math.max(5000, Math.min(Number(options.timeoutMs ?? 25000), 60000));
   const maxAssets = Math.max(50, Math.min(Number(options.maxAssets ?? 800), 4000));
 
+  if (![maxPages, maxDepth, timeoutMs, maxAssets].every(Number.isSafeInteger)) throw new Error('Capture limits must be integers');
   const sitemapUrls = await fetchSitemaps(origin, { timeoutMs });
   // the start URL always comes first so small page caps keep the home page
   const routeOrder = mergeRoutes([startUrl, ...sitemapUrls], [startUrl], origin, { maxPages });
 
   const browser = await chromium.launch({ headless: true });
+  try {
   const pages = [];
   const assetBodies = new Map(); // url -> {contentType, body}
   const failedAssets = new Set();
@@ -175,17 +181,9 @@ export async function captureSite(options = {}) {
     if (backoff) await new Promise((r) => setTimeout(r, 6000));
     else await new Promise((r) => setTimeout(r, 300));
   }
-  // retry assets whose response body raced with the page close, using a
-  // browser request context (some servers 404 plain bots on media files)
-  const retryContext = await browser.newContext();
+  // Static retrieval uses the public-only pinned fetch policy, not the browser's
+  // separate unrestricted API request context.
   const fetchViaBrowser = async (url) => {
-    try {
-      const res = await retryContext.request.get(url, { timeout: timeoutMs });
-      if (res.ok()) {
-        const body = await res.body();
-        return { contentType: res.headers()['content-type'] || '', body: Buffer.from(body) };
-      }
-    } catch { /* fall through */ }
     const r = await fetchResource(url, { timeoutMs, headers: { 'user-agent': CHROME_UA, referer: startUrl } });
     return r.ok ? { contentType: r.contentType, body: r.body } : null;
   };
@@ -217,8 +215,7 @@ export async function captureSite(options = {}) {
       if (got && !looksLikeErrorPage(got, u)) assetBodies.set(u, got);
     }
   }
-  await retryContext.close();
-  await browser.close();
+
 
   // assign local asset files: only assets whose body we actually hold,
   // so generated pages never reference files that were not written
@@ -239,4 +236,5 @@ export async function captureSite(options = {}) {
     totals: { pages: pages.length, okPages: pages.filter((p) => p.ok).length, assets: assetBodies.size },
     durationMs: Date.now() - started
   };
+  } finally { await browser.close(); }
 }

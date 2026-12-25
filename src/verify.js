@@ -95,6 +95,7 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
       throw new Error(`${label} must be between 0 and 1`);
     }
   }
+  if (process.env.SITEMIRROR_TRUSTED_BROWSER !== '1') throw new Error('Rendered verification requires SITEMIRROR_TRUSTED_BROWSER=1 in an isolated trusted browser environment');
   ensurePw();
   const browser = await chromium.launch({ headless: true });
   const results = [];
@@ -107,7 +108,7 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
       // text fidelity
       const [liveRes, localRes] = await Promise.all([
         fetchResource(liveUrl, { timeoutMs: 20000 }),
-        fetchResource(localUrl, { timeoutMs: 15000 })
+        fetchResource(localUrl, { timeoutMs: 15000, allowedLocalOrigin: new URL(baseUrl).origin })
       ]);
       if (liveRes.ok && localRes.ok) {
         const score = textSimilarity(stripHtml(liveRes.body.toString('utf8')), stripHtml(localRes.body.toString('utf8')));
