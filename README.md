@@ -18,7 +18,8 @@ Optional: `--puck` also emits a Puck-compatible config (`puck/config.tsx`) and p
 ## Install and use
 
 ```bash
-npm install
+npm ci
+npx playwright install chromium
 npm run clone -- https://example.com ./cloned-site
 # or:
 npx sitemirror-cloner https://example.com ./cloned-site
@@ -55,6 +56,16 @@ npm run verify -- ./cloned-site
 npm test          # unit tests (routes, links, section planning, JSX) + sitemirror-mcp package tests
 npm run test:e2e  # full pipeline against https://eleventy-base-blog.netlify.app
 ```
+
+## Verification contract
+- A missing or non-successful HTTP page fails the capture/verification rather than being accepted as valid content.
+- Visual mismatch includes changed pixels in the overlapping area **and all non-overlapping image area**. A missing page body or breakpoint width mismatch can't be hidden by cropping.
+- Text comparison is Unicode-aware; it is a heuristic, not semantic translation or a full CJK tokenizer.
+- Verification requires at least one route and viewport. The CLI exits non-zero on verification failures.
+- Run the automated tests with `npm ci && npm test` (Node 22+). Tests for visual comparison use synthetic PNGs and don't require a browser or external website.
+
+## Deployment boundary
+This is a developer CLI for authorized sites. Do not expose it directly as an unrestricted network-facing crawler: isolate its execution, restrict network egress, and use only a disposable output directory. Review generated content and assets before publication. The default end-to-end command uses a public example site, so external availability and browser installation are prerequisites.
 
 ## Agents
 

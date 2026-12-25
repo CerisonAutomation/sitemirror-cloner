@@ -81,9 +81,9 @@ export async function capturePage(browser, pageUrl, { routeMapHint, timeoutMs = 
       error = String(e2.message || e2);
     }
   }
-  if (error) {
+  if (error || status < 200 || status >= 300) {
     await context.close();
-    return { ok: false, url: pageUrl, status, error };
+    return { ok: false, url: pageUrl, status, error: error || `HTTP ${status || 'no response'}` };
   }
   await page.waitForTimeout(300);
   const data = await page.evaluate(pageExtractSource()).catch((e) => null);
