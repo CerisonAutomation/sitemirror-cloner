@@ -53,7 +53,7 @@ async function main() {
     const report = JSON.parse(await fs.readFile(path.join(appDir, 'clone-report.json'), 'utf8'));
     const port = freePort();
     const liveBaseUrl = args['live-url'] || report.origin;
-    const child = spawn('npx', ['next', 'start', '-p', String(port)], { cwd: appDir, stdio: 'inherit' });
+    const child = spawn(process.execPath, [path.join(appDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: appDir, stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' } });
     try {
       const up = await waitForServer(`http://127.0.0.1:${port}/`);
       if (!up) throw new Error('next start did not come up; run `npm run build` in the app first');
@@ -94,15 +94,16 @@ async function main() {
 
   console.log('[3/4] installing + building the generated app ...');
   const run = (cmd, cmdArgs, opts = {}) => new Promise((resolve, reject) => {
-    const child = spawn(cmd, cmdArgs, { stdio: 'inherit', ...opts });
+    const child = spawn(cmd, cmdArgs, { stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' }, ...opts });
+    child.on('error', reject);
     child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`))));
   });
-  await run('npm', ['install', '--no-audit', '--no-fund'], { cwd: outDir });
-  await run('npx', ['next', 'build'], { cwd: outDir });
+  await run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: outDir });
+  await run(process.execPath, [path.resolve(outDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'build'], { cwd: outDir });
 
   console.log('[4/4] verifying ...');
   const port = freePort();
-  const child = spawn('npx', ['next', 'start', '-p', String(port)], { cwd: outDir, stdio: 'inherit' });
+  const child = spawn(process.execPath, [path.resolve(outDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: outDir, stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' } });
   try {
     if (!(await waitForServer(`http://127.0.0.1:${port}/`))) throw new Error('generated app did not start');
     const result = await verifySite({ appDir: outDir, baseUrl: `http://127.0.0.1:${port}`, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route) });

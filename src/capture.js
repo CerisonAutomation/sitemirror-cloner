@@ -120,7 +120,7 @@ export async function captureSite(options = {}) {
   // the start URL always comes first so small page caps keep the home page
   const routeOrder = mergeRoutes([startUrl, ...sitemapUrls], [startUrl], origin, { maxPages });
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.SITEMIRROR_CHROMIUM_PATH || undefined });
   try {
   const pages = [];
   const assetBodies = new Map(); // url -> {contentType, body}

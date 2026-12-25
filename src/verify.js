@@ -97,7 +97,7 @@ export async function verifySite({ appDir, baseUrl, liveBaseUrl, routes, widths 
   }
   if (process.env.SITEMIRROR_TRUSTED_BROWSER !== '1') throw new Error('Rendered verification requires SITEMIRROR_TRUSTED_BROWSER=1 in an isolated trusted browser environment');
   ensurePw();
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.SITEMIRROR_CHROMIUM_PATH || undefined });
   const results = [];
   try {
     const page = await browser.newPage();
