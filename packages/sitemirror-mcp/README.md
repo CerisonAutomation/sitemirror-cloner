@@ -35,14 +35,15 @@ delete_clone   -> deletes a copy (needs confirm: "delete")
 
 ## Install
 
-Node 18 or newer. Nothing else.
+Node 22 or newer and pinned dependencies. MCP messages are limited to 128 KiB per JSON-RPC line; tool arguments are checked against declared types and one tool call may be active at a time.
 
 ```bash
-git clone https://github.com/CerisonAutomation/sitemirror-mcp.git
-cd sitemirror-mcp
+git clone https://github.com/CerisonAutomation/sitemirror-cloner.git
+cd sitemirror-cloner
+npm ci --ignore-scripts
 ```
 
-No `npm install` is needed: there are no dependencies.
+The workspace uses `ipaddr.js` for address classification and `undici` for connection-time DNS validation.
 
 ## Add it to your agent
 
@@ -96,7 +97,7 @@ The answer names the folder and the start page. Example:
 
 ## Where copies go
 
-`~/.sitemirror/clones/<name>/` by default. Set `SITEMIRROR_HOME` to change it.
+`.sitemirror/clones/<name>/` under the current working directory by default. Set `SITEMIRROR_HOME` to change it.
 
 Inside each copy:
 
@@ -121,7 +122,7 @@ sitemap.txt           the pages that were copied
 ## Prove it works
 
 ```bash
-npm test              # 5 unit tests, no network
+npm test              # 16 unit/security tests, synthetic localhost fixtures
 npm run selftest      # 25 end-to-end checks against a local fixture site
 node scripts/real-check.mjs https://example.com/
 ```
@@ -132,7 +133,7 @@ answers 200.
 
 ## How it works
 
-1. Fetch `robots.txt` once and keep its `Disallow` rules.
+1. Parse the start origin robots.txt using the pinned robots parser (user-agent, Allow/Disallow and wildcard rules). Missing 404/410 is allowed; other fetch failures refuse a page crawl. Check every page redirect against the start origin and robots rules. This page crawl policy is not a robots certification for third-party asset hosts.
 2. Breadth-first crawl, same origin only, bounded by pages and depth.
 3. Collect every asset reference from HTML: `link`, `script`, `img`, `srcset`,
    `source`, `video`, `object`, `embed`, inline `style`, `<style>` blocks, and
@@ -153,3 +154,9 @@ it to get around a paywall or a login.
 ## Licence
 
 MIT.
+
+## Safety defaults
+
+Only public HTTP(S) addresses are fetched; redirect targets are checked independently and DNS results are validated before the connection. Response limits are streamed (not checked after a complete download), and each mirror shares a hard 128 MiB response-body download budget across pages, robots.txt and assets, including chunks from partial responses. The budget is debited before retaining chunks; subsequent asset batches are not started once exceeded. This is not a total process-heap limit. `SITEMIRROR_FIXTURE_ORIGIN` permits one exact `http://127.0.0.1:<port>` fixture origin for an operator's local tests. Never set it on an untrusted service.
+
+New mirrors require new folders; the MCP interface does not accept a filesystem destination. Serve and delete accept only managed direct child clone directories, and delete needs an explicit name plus confirmation. The preview is loopback-only, rejects traversal and symlink escapes, disables scripts/forms and external resource requests, and returns 404 for missing files. It is a static study preview, not an interactive replica. Do not open downloaded HTML directly outside these protections. Local filesystem races and network-layer egress controls remain the operator's responsibility.

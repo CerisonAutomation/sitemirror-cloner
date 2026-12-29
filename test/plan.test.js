@@ -53,7 +53,7 @@ test('planComponents emits array props for item groups', () => {
 test('skeletonToJsx converts tokens, attrs and groups to valid JSX', () => {
   const jsx = skeletonToJsx(
     '<section class="hero"><h2>{{t:heading0}}</h2><p>{{t:text0}}</p><img src="{{a:asset0}}" alt="{{t:text1}}"><a href="{{a:link0}}">read</a><!--sitemirror-group:0--></section>',
-    new Map([['0', { itemSkeletonHtml: '<div class="card">{{t:item.text0}}</div>', propName: 'items0' }]])
+    new Map([['0', { itemSkeletonHtml: '<div class="card">{{t:item.text0}}</div>', propName: 'items0', itemNames:['text0'] }]]), new Set(['heading0','text0','asset0','text1','link0','items0'])
   );
   assert.ok(jsx.includes('className="hero"'));
   assert.ok(jsx.includes('<h2>{heading0}</h2>'));
@@ -70,4 +70,22 @@ test('text similarity and html stripping', () => {
   assert.ok(textSimilarity('alpha', 'completely different words here') < 0.3);
   assert.equal(normalizeText('  A   B\tC '), 'a b c');
   assert.equal(stripHtml('<p>Hello &amp; <b>world</b></p>'), 'hello & world');
+});
+
+test('generated JSX cannot execute untrusted token expressions or active elements', () => {
+  const jsx = skeletonToJsx('<p title="{{a:process.env.SECRET}}" onclick="doBad()">{{t:process.env.SECRET}} {{t:text0}}</p>', new Map(), new Set(['text0','process.env.SECRET']));
+  assert.doesNotMatch(jsx,/\{process\.env\.SECRET\}/);
+  assert.doesNotMatch(jsx,/onclick/);
+  assert.match(jsx,/\{text0\}/);
+  assert.throws(()=>skeletonToJsx('<script src="bad.js"></script>'),/Active HTML/);
+  const groups = new Map([['0',{propName:'items0',itemNames:[],itemSkeletonHtml:'<!--sitemirror-group:0-->'}]]);
+  assert.throws(()=>skeletonToJsx('<!--sitemirror-group:0-->',groups,new Set(['items0'])),/recursive/);
+});
+
+test('literal content containing token syntax remains literal after component planning', () => {
+  const blockData = {pageId:'/',role:'section',sig:'section',skeletonHtml:'<p>{{t:text0}}</p>',slots:[{name:'text0',kind:'text',value:'{{t:process.env.SECRET}}'}],groups:[]};
+  const component=planComponents([blockData]).components[0];
+  const jsx=skeletonToJsx(component.skeletonHtml);
+  assert.doesNotMatch(jsx,/\{process\.env\.SECRET\}/);
+  assert.match(jsx,/&#123;&#123;t:process.env.SECRET&#125;&#125;/);
 });

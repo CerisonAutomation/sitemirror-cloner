@@ -106,7 +106,7 @@ function check(label, ok, detail = '') {
 async function main() {
   const { server, port } = await fixtureServer();
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'sitemirror-'));
-  const client = new McpClient({ SITEMIRROR_HOME: home });
+  const client = new McpClient({ SITEMIRROR_HOME: home, SITEMIRROR_FIXTURE_ORIGIN: `http://127.0.0.1:${port}` });
   try {
     const init = await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'selftest', version: '1' } });
     check('initialize returns server name', init.serverInfo?.name === 'sitemirror', `${init.serverInfo?.name} ${init.protocolVersion}`);

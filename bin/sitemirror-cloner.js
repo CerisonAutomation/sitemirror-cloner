@@ -5,7 +5,7 @@
 //     --max-pages N     pages to capture (default 20)
 //     --max-depth N     crawl depth (default 2)
 //     --max-assets N    asset cap (default 800)
-//     --puck            also emit a Puck-compatible config + page data
+//     --puck            reserved; disabled pending integration verification
 //     --verify          run content + visual verification after generation
 //   sitemirror-cloner verify <appDir>   verify an existing generated app
 
@@ -15,6 +15,7 @@ import path from 'node:path';
 import { captureSite } from '../src/capture.js';
 import { generateApp } from '../src/generate.js';
 import { verifySite, summarizeVerification } from '../src/verify.js';
+import { startNextPreview } from '../src/next-preview.js';
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -30,46 +31,31 @@ function parseArgs(argv) {
   return args;
 }
 
-const freePort = () => 30000 + Math.floor(Math.random() * 20000);
-
-async function waitForServer(url, timeoutMs = 90000) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    try {
-      const res = await fetch(url);
-      if (res.status < 500) return true;
-    } catch { /* not up yet */ }
-    await new Promise((r) => setTimeout(r, 800));
-  }
-  return false;
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const command = args._[0];
+  if (args.puck) throw new Error("The --puck exporter is disabled until its dependency and generated-app integration are verified.");
 
   if (command === 'verify') {
     const appDir = path.resolve(args._[1] || '.');
     const report = JSON.parse(await fs.readFile(path.join(appDir, 'clone-report.json'), 'utf8'));
-    const port = freePort();
     const liveBaseUrl = args['live-url'] || report.origin;
-    const child = spawn('npx', ['next', 'start', '-p', String(port)], { cwd: appDir, stdio: 'inherit' });
+    const preview = await startNextPreview(appDir);
     try {
-      const up = await waitForServer(`http://127.0.0.1:${port}/`);
-      if (!up) throw new Error('next start did not come up; run `npm run build` in the app first');
-      const result = await verifySite({ appDir, baseUrl: `http://127.0.0.1:${port}`, liveBaseUrl, routes: report.pages.map((p) => p.route) });
+      const result = await verifySite({ appDir, baseUrl: preview.baseUrl, liveBaseUrl, routes: report.pages.map((p) => p.route), sourceUrls: Object.fromEntries(report.pages.map(p => [p.route,p.url])) });
+      if (preview.child.exitCode !== null || preview.child.signalCode !== null) throw new Error('Next verification process exited');
       await fs.writeFile(path.join(appDir, 'verify-report.json'), JSON.stringify(result, null, 2));
       console.log(summarizeVerification(result));
       process.exitCode = result.totals.failed ? 1 : 0;
     } finally {
-      child.kill('SIGTERM');
+      await preview.stop();
     }
     return;
   }
 
   const url = command;
   if (!url || !/^https?:\/\//i.test(url)) {
-    console.error('Usage: sitemirror-cloner <url> [outDir] [--max-pages N] [--max-depth N] [--puck] [--verify]');
+    console.error('Usage: sitemirror-cloner <url> [outDir] [--max-pages N] [--max-depth N] [--verify]');
     process.exit(1);
   }
   const outDir = args._[1] || path.join(process.cwd(), 'cloned-site');
@@ -83,34 +69,29 @@ async function main() {
   console.log(`      pages ${capture.totals.okPages}/${capture.totals.pages}, assets ${capture.totals.assets}, ${capture.durationMs}ms`);
 
   console.log('[2/4] generating Next.js app ...');
-  const { plan, report } = await generateApp(capture, { outDir, puck: Boolean(args.puck) });
+  const { plan, report } = await generateApp(capture, { outDir });
   console.log(`      components ${report.totals.components}, sections ${report.totals.sections}, app at ${outDir}`);
-
-  if (args.puck) {
-    const { emitPuck } = await import('../src/puck.js');
-    await emitPuck(plan, { outDir });
-    console.log('      puck config + page data written to puck/');
-  }
 
   console.log('[3/4] installing + building the generated app ...');
   const run = (cmd, cmdArgs, opts = {}) => new Promise((resolve, reject) => {
-    const child = spawn(cmd, cmdArgs, { stdio: 'inherit', ...opts });
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`))));
+    const child = spawn(cmd, cmdArgs, { stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' }, ...opts });
+    const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error(`${cmd} exceeded the three-minute build/install deadline`)); }, 180000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', (code, signal) => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code ?? signal}`)); });
   });
-  await run('npm', ['install', '--no-audit', '--no-fund'], { cwd: outDir });
-  await run('npx', ['next', 'build'], { cwd: outDir });
+  await run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--fetch-retries', '0', '--fetch-timeout', '45000'], { cwd: outDir });
+  await run(process.execPath, [path.resolve(outDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'build'], { cwd: outDir });
 
   console.log('[4/4] verifying ...');
-  const port = freePort();
-  const child = spawn('npx', ['next', 'start', '-p', String(port)], { cwd: outDir, stdio: 'inherit' });
+  const preview = await startNextPreview(outDir);
   try {
-    if (!(await waitForServer(`http://127.0.0.1:${port}/`))) throw new Error('generated app did not start');
-    const result = await verifySite({ appDir: outDir, baseUrl: `http://127.0.0.1:${port}`, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route) });
+    const result = await verifySite({ appDir: outDir, baseUrl: preview.baseUrl, liveBaseUrl: report.origin, routes: report.pages.map((p) => p.route), sourceUrls: Object.fromEntries(report.pages.map(p => [p.route,p.url])) });
+    if (preview.child.exitCode !== null || preview.child.signalCode !== null) throw new Error('Next verification process exited');
     await fs.writeFile(path.join(outDir, 'verify-report.json'), JSON.stringify(result, null, 2));
     console.log(summarizeVerification(result));
     process.exitCode = result.totals.failed ? 1 : 0;
   } finally {
-    child.kill('SIGTERM');
+    await preview.stop();
   }
 }
 
