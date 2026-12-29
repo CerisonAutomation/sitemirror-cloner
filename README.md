@@ -82,6 +82,9 @@ This is a developer CLI for authorized sites. Do not expose it directly as an un
 
 MIT - see `LICENSE` (Copyright (c) 2026 CerisonAutomation) and `packages/sitemirror-mcp/LICENSE` for the upstream package. Clone only what you may copy: the cloned site's content and design remain the property of their owner. Publish a clone only if you have the right to use it.
 
+
+**29 December 2026 re-verification:** a clean locked dependency install and the full synthetic `npm test` gate on Node 24.24.0 passed 41 cloner tests, 16 bundled MCP tests and 25 fixture protocol checks. The macOS fixture now compares physical paths, retaining all traversal and symlink rejection checks. No external website was crawled. Full fresh browser/generated-site E2E and hosted CI remain unverified.
+
 ## Security boundary and verification
 
 - The static MCP mirror uses bounded streaming downloads, validates each redirect and pins public DNS answers at socket connection time. It rejects private/special IP destinations, credentials in URLs and mixed private/public DNS results. This is an application-level control, not a substitute for an egress firewall.

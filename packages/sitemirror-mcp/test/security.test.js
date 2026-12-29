@@ -77,7 +77,8 @@ test('delete and serve resolution only accept managed non-symlink direct child c
     await fs.writeFile(path.join(outside, 'marker'), 'keep');
     await fs.symlink(outside, path.join(root, 'escape'), 'dir');
     await fs.mkdir(path.join(root, 'unmanaged'));
-    assert.equal((await resolveClone('good')).dir, good);
+    // macOS /tmp is an alias of /private/tmp. The resolver returns the physical path.
+    assert.equal((await resolveClone('good')).dir, await fs.realpath(good));
     for (const name of [outside, '../outside', root, '.', '..', 'escape', 'unmanaged']) {
       await assert.rejects(resolveClone(name));
       await assert.rejects(deleteClone(name, 'delete'));
