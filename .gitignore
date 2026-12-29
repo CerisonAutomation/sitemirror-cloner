@@ -7,3 +7,4 @@ node_modules/
 /.github-schemas.json
 /.work/
 /output/
+/.push/
